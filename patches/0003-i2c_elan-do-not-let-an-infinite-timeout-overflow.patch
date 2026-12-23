@@ -1,0 +1,41 @@
+From 1c991ceb0b4e8b900fa037b3b21e1f6b2fb49f52 Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Wed, 23 Dec 2026 08:12:44 +0900
+Subject: [PATCH 3/4] i2c_elan: do not let an infinite timeout overflow
+
+The input server reads touchpads with B_INFINITE_TIMEOUT. The driver added
+that to the current time, so the deadline wrapped to a negative value.
+With an input ready line the touchpad was still read whenever the line was
+asserted. Without one, as on the Dell Chromebook 3110 (cret), the deadline
+was checked before the first read: every call timed out at once and the
+touchpad was never read at all.
+
+Clamp the deadline, as TouchpadProtocolHandler does.
+
+Assisted-by: Claude Opus 5.6
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
+index 48eda657c5..8552e23fc7 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
+@@ -356,8 +356,11 @@ ELANDevice::_Sleep()
+ status_t
+ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
+ {
+-	bigtime_t deadline = timeout < 0
+-		? B_INFINITE_TIMEOUT : system_time() + timeout;
++	// The input server waits with B_INFINITE_TIMEOUT; adding that to the
++	// current time would overflow, and every call would time out at once.
++	bigtime_t start = system_time();
++	bigtime_t deadline = timeout < 0 || timeout >= B_INFINITE_TIMEOUT - start
++		? B_INFINITE_TIMEOUT : start + timeout;
+ 
+ 	// Without an input ready line the touchpad is read at a fixed rate.
+ 	bool mustWait = fInputReady == NULL;
+-- 
+2.45.0
+

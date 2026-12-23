@@ -1,0 +1,59 @@
+# Dell Chromebook 3110용 RenkuOS 터치패드 패치
+
+For English, see [`README.md`](README.md).
+
+Dell Chromebook 3110(보드명 `cret`, Intel Jasper Lake)의 터치패드는
+[RenkuOS](https://github.com/RenkuOS/Source)에서 동작하지 않습니다. 이 패치를 적용하면
+동작합니다. `build-iso.sh`는 패치가 들어간 설치용 USB 이미지를 만듭니다.
+
+## USB 만들기
+
+macOS나 Linux에서 Docker를 켜고, 디스크 여유 공간을 10GB 정도 확보한 뒤 실행합니다.
+
+```sh
+./build-iso.sh --usb /dev/diskN
+```
+
+이미지를 빌드한 다음 USB에 씁니다. **USB의 내용은 모두 지워집니다.** 스크립트는 외장 디스크
+전체만 받아들이고, 쓰기 전에 디스크 정보를 보여준 뒤 이름을 직접 입력해야 진행합니다.
+디스크 이름은 `diskutil list external`(macOS)이나 `lsblk`(Linux)로 확인하세요.
+
+첫 빌드는 RenkuOS 툴체인과 소스, 패키지를 내려받습니다. Apple Silicon Mac에서 40분
+걸렸습니다. 다음 빌드부터는 받아 둔 것을 다시 씁니다.
+
+| 명령 | 하는 일 |
+|---|---|
+| `./build-iso.sh` | `RenkuOS-x86_64-chromebook-3110.iso`만 빌드 |
+| `./build-iso.sh --iso 파일 --usb /dev/diskN` | 이미 만든 이미지를 USB에 쓰기만 함 |
+| `RENKU_REF=main ./build-iso.sh` | 시험한 커밋 대신 최신 RenkuOS 소스로 빌드 |
+
+`docker volume rm renkuos-chromebook-3110`을 실행하면 빌드가 쓴 공간을 비웁니다.
+
+## 설치
+
+Chromebook이 USB로 다른 운영체제를 부팅할 수 있어야 합니다. 즉
+[MrChromebox](https://docs.mrchromebox.tech/) 같은 전체 UEFI 펌웨어가 필요합니다.
+USB로 부팅해 설치를 고르고 내장 디스크를 선택하세요. Chrome OS는 지워집니다.
+
+나중에 시스템을 업데이트하면 패치된 드라이버가 업데이트의 드라이버로 바뀝니다. 패치가
+RenkuOS에 포함되기 전이라면 그때 터치패드가 다시 동작하지 않습니다.
+
+## 패치 내용
+
+| 패치 | 문제 |
+|---|---|
+| `0001` pch_i2c | Jasper Lake I2C 컨트롤러의 리셋을 풀지 않았음 |
+| `0002` i2c_hid | HID over I2C를 쓰는 터치패드까지 Goodix 장치를 모두 건너뛰었음 |
+| `0003` i2c_elan | 무한 대기 시간이 오버플로해 Elan 터치패드를 한 번도 읽지 않았음 |
+| `0004` i2c_elan | 데이터가 준비됐을 때가 아니라 8ms마다 읽어 커서가 튀었음 |
+
+3110에는 Elan 또는 Goodix 터치패드가 들어 있습니다. Elan(`ELAN0000`)은 실제 기기에서
+확인했습니다. Goodix(`GDIX0000`, 패치 `0002`)는 확인하지 못했습니다.
+
+## AI 사용 고지
+
+이 패치의 일부는 AI 코딩 도구(Anthropic의 Claude)의 도움을 받아 개발했습니다.
+
+## 라이선스
+
+MIT. [`LICENSE`](LICENSE)를 참고하세요.

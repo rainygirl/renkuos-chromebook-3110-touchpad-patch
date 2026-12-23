@@ -1,0 +1,182 @@
+From cec3bf342520774a0423acee2b18f14a76e9bea4 Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Wed, 23 Dec 2026 08:43:41 +0900
+Subject: [PATCH 4/4] i2c_elan: read the touchpad when its interrupt says so
+
+Without a GPIO interrupt resource the driver read the touchpad every 8 ms,
+whether it had a report or not. Measured on the Dell Chromebook 3110
+(cret) with a finger moving, such reads regularly return empty two or
+three times in a row: 101 gaps of more than 18 ms in 8 s, up to 32 ms, after
+which the pointer jumps ahead. Reading only while the line is asserted, the
+longest gap in 8 s was 9.3 ms.
+
+Use a plain interrupt resource, as i2c_hid does, and read when it fires. An
+edge can be missed, so look at the touchpad after 100 ms of silence as well,
+and poll as before if it has a report nevertheless.
+
+Assisted-by: Claude Opus 5.6
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ .../kernel/drivers/input/i2c_elan/Driver.cpp  |  3 +-
+ .../drivers/input/i2c_elan/ELANDevice.cpp     | 39 +++++++++++++++++--
+ .../drivers/input/i2c_elan/ELANDevice.h       |  2 +
+ .../drivers/input/i2c_hid/InputReadyLine.h    |  4 ++
+ 4 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/src/add-ons/kernel/drivers/input/i2c_elan/Driver.cpp b/src/add-ons/kernel/drivers/input/i2c_elan/Driver.cpp
+index 577b5f3fc5..518e762837 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_elan/Driver.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_elan/Driver.cpp
+@@ -306,7 +306,8 @@ i2c_elan_init_driver(device_node *node, void **driverCookie)
+ 			&handlePointer, false) == B_OK) {
+ 		inputReady = new(std::nothrow) InputReadyLine;
+ 		if (inputReady != NULL
+-			&& inputReady->Init(sACPI, (acpi_handle)handlePointer) != B_OK) {
++			&& inputReady->Init(sACPI, (acpi_handle)handlePointer, true)
++				!= B_OK) {
+ 			delete inputReady;
+ 			inputReady = NULL;
+ 		}
+diff --git a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
+index 8552e23fc7..1f7bd2b602 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
+@@ -68,6 +68,11 @@
+ static const bigtime_t kInputReadyPollInterval = 1000;
+ static const bigtime_t kBlindPollInterval = 8000;
+ 
++// The touchpad reports about every 10 ms while it is touched. When its line
++// stays quiet for this long, it is read anyway: an edge may have been missed,
++// or the interrupt may not work at all.
++static const bigtime_t kLineSilentTimeout = 100000;
++
+ // A touch of two or more fingers that ends within this time, without moving
+ // or pressing the pad, is a tap for the right (or middle) button.
+ static const bigtime_t kMultiFingerTapTimeout = 250000;
+@@ -93,6 +98,7 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
+ 		fMaxY(0),
+ 		fPressureAdjustment(0),
+ 		fBadReports(0),
++		fLineSilent(false),
+ 		fFingerMask(0),
+ 		fLastFingerMask(0),
+ 		fPositionX(0),
+@@ -364,6 +370,7 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
+ 
+ 	// Without an input ready line the touchpad is read at a fixed rate.
+ 	bool mustWait = fInputReady == NULL;
++	bigtime_t nextBlindRead = _NextBlindRead();
+ 
+ 	while (true) {
+ 		if (fRemoved)
+@@ -377,8 +384,9 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
+ 			return B_OK;
+ 		}
+ 
+-		bool ready = !mustWait
+-			&& (fInputReady == NULL || fInputReady->IsAsserted());
++		bool asserted = fInputReady != NULL && fInputReady->IsAsserted();
++		bool ready = !mustWait && (fInputReady == NULL || asserted
++			|| system_time() >= nextBlindRead);
+ 		if (!ready) {
+ 			bigtime_t now = system_time();
+ 			if (now >= deadline)
+@@ -401,6 +409,7 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
+ 		mustWait = fInputReady == NULL;
+ 
+ 		status_t status = _Receive(fReport, fReportLength);
++		nextBlindRead = _NextBlindRead();
+ 		if (status != B_OK) {
+ 			if (fBadReports++ < 10)
+ 				ERROR("failed to read report: %s\n", strerror(status));
+@@ -425,10 +434,15 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
+ 
+ 		// Some touchpads repeat their last report when read without one
+ 		// pending; only pass on changes then.
+-		if (fInputReady == NULL
++		if (!asserted
+ 			&& memcmp(fReport, fLastReport, fReportLength) == 0) {
+ 			continue;
+ 		}
++		if (fInputReady != NULL && fLineSilent == asserted) {
++			// A report without the line: poll until the line works.
++			fLineSilent = !asserted;
++			nextBlindRead = _NextBlindRead();
++		}
+ 		memcpy(fLastReport, fReport, fReportLength);
+ 
+ 		int count = _ParseReport(fReport, movement);
+@@ -440,6 +454,19 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
+ }
+ 
+ 
++/*!	When to read the touchpad although its line is quiet. A line that is read
++	as a level always tells; the edge of an interrupt can be missed.
++*/
++bigtime_t
++ELANDevice::_NextBlindRead() const
++{
++	if (fInputReady == NULL || !fInputReady->IsInterrupt())
++		return B_INFINITE_TIMEOUT;
++	return system_time()
++		+ (fLineSilent ? kBlindPollInterval : kLineSilentTimeout);
++}
++
++
+ int
+ ELANDevice::_ParseReport(const uint8* report, touchpad_movement* movement)
+ {
+@@ -717,9 +744,15 @@ ELANDevice::_Exec(const uint8* cmd, size_t cmdLength, void* buffer,
+ 	status_t status = fI2C->acquire_bus(fI2CCookie);
+ 	if (status != B_OK)
+ 		return status;
++	// A plain read takes the report the line stands for.
++	bool readsReport = fInputReady != NULL && cmdLength == 0;
++	if (readsReport)
++		fInputReady->BeginRead();
+ 	status = fI2C->exec_command(fI2CCookie,
+ 		length > 0 ? I2C_OP_READ_STOP : I2C_OP_WRITE_STOP, cmd, cmdLength,
+ 		buffer, length);
++	if (readsReport)
++		fInputReady->EndRead();
+ 	fI2C->release_bus(fI2CCookie);
+ 	return status;
+ }
+diff --git a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h
+index 19aa940efc..e645fe4552 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h
++++ b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h
+@@ -56,6 +56,7 @@ private:
+ 
+ 			status_t			_ReadReport(touchpad_movement* movement,
+ 									bigtime_t timeout);
++			bigtime_t			_NextBlindRead() const;
+ 			int					_ParseReport(const uint8* report,
+ 									touchpad_movement* movement);
+ 			void				_TrackPosition(touchpad_movement* movement,
+@@ -98,6 +99,7 @@ private:
+ 			uint8				fReport[ELAN_MAX_REPORT_LENGTH];
+ 			uint8				fLastReport[ELAN_MAX_REPORT_LENGTH];
+ 			uint32				fBadReports;
++			bool				fLineSilent;
+ 
+ 			elan_finger			fFingers[ELAN_MAX_FINGERS];
+ 			elan_finger			fLastFingers[ELAN_MAX_FINGERS];
+diff --git a/src/add-ons/kernel/drivers/input/i2c_hid/InputReadyLine.h b/src/add-ons/kernel/drivers/input/i2c_hid/InputReadyLine.h
+index 68d633415e..afc6ec724d 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_hid/InputReadyLine.h
++++ b/src/add-ons/kernel/drivers/input/i2c_hid/InputReadyLine.h
+@@ -28,6 +28,10 @@ public:
+ 
+ 			bool				IsAsserted() const;
+ 
++			// Whether the line is an interrupt, whose edges can be missed.
++			bool				IsInterrupt() const
++									{ return fIrq >= 0; }
++
+ 			// For a line that is an interrupt rather than a GPIO pad: call
+ 			// BeginRead() before reading the input register, and EndRead()
+ 			// after it, whether the read worked or not.
+-- 
+2.45.0
+

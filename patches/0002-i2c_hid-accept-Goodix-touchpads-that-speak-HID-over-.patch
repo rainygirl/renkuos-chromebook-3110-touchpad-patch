@@ -1,0 +1,38 @@
+From ee4a97c481e08f60de7267b5bc85cc6b385d36f9 Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Tue, 22 Dec 2026 22:46:52 +0900
+Subject: [PATCH 2/4] i2c_hid: accept Goodix touchpads that speak HID over I2C
+
+All GDIX* devices were left to i2c_goodix, which only takes the GDIX1001
+and GDIX1002 touch screens. The GDIX0000 touchpad of the Dell Chromebook
+3110 is a HID over I2C device and got no driver. Only leave out GDIX100*
+and GODX0911.
+
+Assisted-by: Claude Opus 5.6
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ src/add-ons/kernel/drivers/input/i2c_hid/Driver.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/add-ons/kernel/drivers/input/i2c_hid/Driver.cpp b/src/add-ons/kernel/drivers/input/i2c_hid/Driver.cpp
+index 12fefcf559..8c8fb92ede 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_hid/Driver.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_hid/Driver.cpp
+@@ -282,9 +282,11 @@ i2c_hid_support(device_node *parent)
+ 	const char *name;
+ 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &name,
+ 			false) == B_OK && name != NULL
+-		&& (strncmp(name, "GDIX", 4) == 0 || strcmp(name, "GODX0911") == 0)) {
+-		// Goodix controllers claim PNP0C50, but only speak their own
+-		// protocol; i2c_goodix handles them.
++		&& (strncmp(name, "GDIX100", 7) == 0
++			|| strcmp(name, "GODX0911") == 0)) {
++		// These Goodix touch screens claim PNP0C50, but only speak their own
++		// protocol; i2c_goodix handles them. Others, like the GDIX0000
++		// touchpad of the Dell Chromebook 3110, do speak HID over I2C.
+ 		TRACE("i2c_hid_support found a Goodix device\n");
+ 		return 0.0;
+ 	}
+-- 
+2.45.0
+

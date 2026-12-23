@@ -1,0 +1,4 @@
+*.iso
+*.iso.part
+*.sha256
+.DS_Store
