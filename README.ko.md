@@ -1,4 +1,4 @@
-# Dell Chromebook 3110용 RenkuOS 터치패드·스피커 패치
+# Dell Chromebook 3110용 RenkuOS 터치패드·스피커·밝기 키 패치
 
 For English, see [`README.md`](README.md).
 
@@ -47,6 +47,7 @@ RenkuOS에 포함되기 전이라면 그때 터치패드와 스피커가 다시 
 | `0003` i2c_elan | 무한 대기 시간이 오버플로해 Elan 터치패드를 한 번도 읽지 않았음 |
 | `0004` i2c_elan | 데이터가 준비됐을 때가 아니라 8ms마다 읽어 커서가 튀었음 |
 | `0005` sof | 스피커가 오디오 DSP 뒤에 있는데 DSP 드라이버가 없었음("could not find the mixer") |
+| `0006` ps2, intel_extreme | 밝기 키 입력을 버렸고, GPU가 데스크톱용으로 분류돼 백라이트 조절을 제공하지 않았음 |
 
 3110에는 Elan 또는 Goodix 터치패드가 들어 있습니다. Elan(`ELAN0000`)은 실제 기기에서
 확인했습니다. Goodix(`GDIX0000`, 패치 `0002`)는 확인하지 못했습니다.

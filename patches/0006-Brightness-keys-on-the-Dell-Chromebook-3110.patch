@@ -1,0 +1,82 @@
+From 0058cbc2b9f6e0c8d3aa7e6872a5f5f652e653e8 Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Fri, 25 Dec 2026 00:21:54 +0000
+Subject: [PATCH] Brightness keys on the Dell Chromebook 3110
+
+The Chromebook keyboard sends its brightness keys as E0 14 and E0 15,
+which the AT keymap left unmapped, so the key events were dropped. Map
+them to the consumer page brightness usages that the default Shortcuts
+already bind to "screenmode -b".
+
+intel_extreme only offered the backlight hooks for mobile device IDs.
+The Jasper Lake GPU of this Chromebook (0x4e55) is listed as a desktop
+part, though it drives an eDP panel. Offer them as well when a port is
+an internal panel.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ headers/private/input/ATKeymap.h              |  4 ++--
+ .../accelerants/intel_extreme/hooks.cpp       | 22 +++++++++++++++++--
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/headers/private/input/ATKeymap.h b/headers/private/input/ATKeymap.h
+index d376bd97ac..8bc718c1d8 100644
+--- a/headers/private/input/ATKeymap.h
++++ b/headers/private/input/ATKeymap.h
+@@ -165,8 +165,8 @@ const static uint32 kATKeycodeMap[] = {
+ 	0x00,   // UNMAPPED
+ 	0x00,   // UNMAPPED
+ 	0x00,   // UNMAPPED
+-	0x00,   // UNMAPPED
+-	0x00,   // UNMAPPED
++	HID_CONSUMER(DISPLAY_BRIGHTNESS_DECREMENT), // Chromebook: Brightness down
++	HID_CONSUMER(DISPLAY_BRIGHTNESS_INCREMENT), // Chromebook: Brightness up
+ 	0x00,   // UNMAPPED		150
+ 	0x00,   // UNMAPPED
+ 	0x00,   // UNMAPPED
+diff --git a/src/add-ons/accelerants/intel_extreme/hooks.cpp b/src/add-ons/accelerants/intel_extreme/hooks.cpp
+index 1ebf2adc32..084d12fbaa 100644
+--- a/src/add-ons/accelerants/intel_extreme/hooks.cpp
++++ b/src/add-ons/accelerants/intel_extreme/hooks.cpp
+@@ -11,6 +11,24 @@
+ #include "accelerant.h"
+ 
+ 
++/*!	A mobile GPU, or one driving a built-in panel: some laptop GPUs share
++	their device ID with desktop parts (Jasper Lake 0x4e55 in the Dell
++	Chromebook 3110), and are only told apart by their eDP panel.
++*/
++static bool
++has_backlight()
++{
++	if (gInfo->shared_info->device_type.IsMobile())
++		return true;
++
++	for (uint32 i = 0; i < gInfo->port_count; i++) {
++		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsInternalPanel())
++			return true;
++	}
++	return false;
++}
++
++
+ extern "C" void*
+ get_accelerant_hook(uint32 feature, void* data)
+ {
+@@ -50,10 +68,10 @@ get_accelerant_hook(uint32 feature, void* data)
+ 
+ 		/* laptop panel backlight, or the monitor's own brightness (DDC/CI) */
+ 		case B_SET_BRIGHTNESS:
+-			if (gInfo->shared_info->device_type.IsMobile())
++			if (has_backlight())
+ 				return (void*)intel_set_brightness;
+ 		case B_GET_BRIGHTNESS:
+-			if (gInfo->shared_info->device_type.IsMobile())
++			if (has_backlight())
+ 				return (void*)intel_get_brightness;
+ 
+ 			return NULL;
+-- 
+2.34.1
+

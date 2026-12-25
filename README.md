@@ -1,4 +1,4 @@
-# RenkuOS touchpad and speaker patches for the Dell Chromebook 3110
+# RenkuOS touchpad, speaker and brightness key patches for the Dell Chromebook 3110
 
 한국어 버전은 [`README.ko.md`](README.ko.md) 참고 / For Korean, see [`README.ko.md`](README.ko.md).
 
@@ -51,6 +51,7 @@ working then.
 | `0003` i2c_elan | An infinite timeout overflowed, so the Elan touchpad was never read. |
 | `0004` i2c_elan | The touchpad was read every 8 ms instead of when it had a report, and the pointer jumped. |
 | `0005` sof | The speaker is behind the audio DSP, which had no driver ("could not find the mixer"). |
+| `0006` ps2, intel_extreme | The brightness keys were dropped, and the GPU, listed as a desktop part, offered no backlight control. |
 
 The 3110 comes with an Elan or a Goodix touchpad. The Elan one (`ELAN0000`) was
 tested on a real machine. The Goodix one (`GDIX0000`, patch `0002`) was not.
