@@ -1,8 +1,8 @@
-# Dell Chromebook 3110용 RenkuOS 터치패드 패치
+# Dell Chromebook 3110용 RenkuOS 터치패드·스피커 패치
 
 For English, see [`README.md`](README.md).
 
-Dell Chromebook 3110(보드명 `cret`, Intel Jasper Lake)의 터치패드는
+Dell Chromebook 3110(보드명 `cret`, Intel Jasper Lake)의 터치패드와 스피커는
 [RenkuOS](https://github.com/RenkuOS/Source)에서 동작하지 않습니다. 이 패치를 적용하면
 동작합니다. `build-iso.sh`는 패치가 들어간 설치용 USB 이미지를 만듭니다.
 
@@ -36,7 +36,7 @@ Chromebook이 USB로 다른 운영체제를 부팅할 수 있어야 합니다. �
 USB로 부팅해 설치를 고르고 내장 디스크를 선택하세요. Chrome OS는 지워집니다.
 
 나중에 시스템을 업데이트하면 패치된 드라이버가 업데이트의 드라이버로 바뀝니다. 패치가
-RenkuOS에 포함되기 전이라면 그때 터치패드가 다시 동작하지 않습니다.
+RenkuOS에 포함되기 전이라면 그때 터치패드와 스피커가 다시 동작하지 않습니다.
 
 ## 패치 내용
 
@@ -46,9 +46,15 @@ RenkuOS에 포함되기 전이라면 그때 터치패드가 다시 동작하지 
 | `0002` i2c_hid | HID over I2C를 쓰는 터치패드까지 Goodix 장치를 모두 건너뛰었음 |
 | `0003` i2c_elan | 무한 대기 시간이 오버플로해 Elan 터치패드를 한 번도 읽지 않았음 |
 | `0004` i2c_elan | 데이터가 준비됐을 때가 아니라 8ms마다 읽어 커서가 튀었음 |
+| `0005` sof | 스피커가 오디오 DSP 뒤에 있는데 DSP 드라이버가 없었음("could not find the mixer") |
 
 3110에는 Elan 또는 Goodix 터치패드가 들어 있습니다. Elan(`ELAN0000`)은 실제 기기에서
 확인했습니다. Goodix(`GDIX0000`, 패치 `0002`)는 확인하지 못했습니다.
+
+스피커는 DSP 펌웨어로 소리를 내며, 펌웨어는 빌드할 때 내려받습니다.
+[sof-bin 2026.09.2](https://github.com/thesofproject/sof-bin/releases/tag/v2026.09.2)의
+`community/sof-jsl.ri`를 `build-iso.sh`에 적힌 SHA-256으로 확인한 뒤, 수정 없이 라이선스
+파일 `LICENCE.Intel`과 함께 넣습니다. 이어폰 단자와 마이크는 아직 동작하지 않습니다.
 
 ## AI 사용 고지
 

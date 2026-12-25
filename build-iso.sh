@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Builds a RenkuOS x86_64 USB image with the Dell Chromebook 3110 touchpad
-# patches, and optionally writes it to a USB stick. Runs on macOS and Linux;
+# and speaker patches, and optionally writes it to a USB stick. Runs on macOS and Linux;
 # all it needs is Docker (and about 10 GB of free disk space).
 #
 #   ./build-iso.sh                    build the ISO next to this script
@@ -156,6 +156,26 @@ git am -q /patches/*.patch || {
 	exit 1
 }
 git log --oneline -5
+
+# Sound Open Firmware for the speaker (patch 0005): sof-bin's community
+# signed sof-jsl.ri, unmodified, with its licence. The haiku package brings
+# it from this directory.
+SOF_BIN=sof-bin-2026.09.2
+SOF_SHA256=5f7bc30b2b5c1e6b0da55a33fc44e2b7f56ae9b06952edcde614f51ef6b943e1
+mkdir -p /work/cache
+if ! echo "$SOF_SHA256  /work/cache/$SOF_BIN.tar.gz" | sha256sum -c --status; then
+	echo "Downloading $SOF_BIN..."
+	wget -q -O /work/cache/$SOF_BIN.tar.gz \
+		"https://github.com/thesofproject/sof-bin/releases/download/v${SOF_BIN#sof-bin-}/$SOF_BIN.tar.gz"
+	echo "$SOF_SHA256  /work/cache/$SOF_BIN.tar.gz" | sha256sum -c --quiet
+fi
+SOF_DIR=data/system/data/firmware/intel/sof/community
+mkdir -p "$SOF_DIR"
+tar -xzf /work/cache/$SOF_BIN.tar.gz -O $SOF_BIN/sof/community/sof-jsl.ri \
+	> "$SOF_DIR/sof-jsl.ri"
+tar -xzf /work/cache/$SOF_BIN.tar.gz -O $SOF_BIN/LICENCE.Intel \
+	> "$SOF_DIR/LICENCE.Intel"
+
 cat > build/jam/UserBuildConfig <<EOF
 HAIKU_IMAGE_LABEL = "$HAIKU_IMAGE_LABEL" ;
 HAIKU_REVISION = "$HAIKU_REVISION" ;

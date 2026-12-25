@@ -1,10 +1,10 @@
-# RenkuOS touchpad patches for the Dell Chromebook 3110
+# RenkuOS touchpad and speaker patches for the Dell Chromebook 3110
 
 한국어 버전은 [`README.ko.md`](README.ko.md) 참고 / For Korean, see [`README.ko.md`](README.ko.md).
 
-The touchpad of the Dell Chromebook 3110 (board `cret`, Intel Jasper Lake) does
-not work in [RenkuOS](https://github.com/RenkuOS/Source). These patches make it
-work, and `build-iso.sh` builds a USB image that has them, for installing
+The touchpad and the speaker of the Dell Chromebook 3110 (board `cret`, Intel
+Jasper Lake) do not work in [RenkuOS](https://github.com/RenkuOS/Source). These
+patches make them work, and `build-iso.sh` builds a USB image that has them, for installing
 RenkuOS on the Chromebook.
 
 ## Make a USB stick
@@ -39,7 +39,8 @@ Boot from the stick, choose to install, and pick the internal disk. This erases
 Chrome OS.
 
 A later system update replaces the patched drivers with those of the update.
-Until the patches are part of RenkuOS, the touchpad stops working then.
+Until the patches are part of RenkuOS, the touchpad and the speaker stop
+working then.
 
 ## The patches
 
@@ -49,9 +50,17 @@ Until the patches are part of RenkuOS, the touchpad stops working then.
 | `0002` i2c_hid | All Goodix devices were skipped, also the touchpads that speak HID over I2C. |
 | `0003` i2c_elan | An infinite timeout overflowed, so the Elan touchpad was never read. |
 | `0004` i2c_elan | The touchpad was read every 8 ms instead of when it had a report, and the pointer jumped. |
+| `0005` sof | The speaker is behind the audio DSP, which had no driver ("could not find the mixer"). |
 
 The 3110 comes with an Elan or a Goodix touchpad. The Elan one (`ELAN0000`) was
 tested on a real machine. The Goodix one (`GDIX0000`, patch `0002`) was not.
+
+The speaker plays through the DSP's firmware, which the build downloads:
+`community/sof-jsl.ri` of
+[sof-bin 2026.09.2](https://github.com/thesofproject/sof-bin/releases/tag/v2026.09.2),
+checked against a SHA-256 in `build-iso.sh` and shipped unmodified with its
+licence, `LICENCE.Intel`. The headphone jack and the microphones do not work
+yet.
 
 ## AI disclosure
 

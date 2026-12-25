@@ -1,0 +1,4468 @@
+From 211ef5e4bf01b0f63a4849797e4dc2009ec56a57 Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Fri, 25 Dec 2026 00:13:06 +0000
+Subject: [PATCH 5/5] sof: a Sound Open Firmware driver for the Jasper Lake
+ audio DSP
+
+The Dell Chromebook 3110 has no HD Audio codec on its speaker: a MAX98360A
+amplifier sits on SSP1 of the cAVS 2.0 DSP, and hda only found the
+display codec. "could not find the mixer" and no sound.
+
+sof boots the DSP the way Linux's SOF driver does (IPC3), sets up the
+speaker pipeline that sof-jsl-cs42l42-mx98360a.tplg describes, publishes
+an hmulti device and switches the amplifier on GPP_D17 while it plays.
+hda no longer claims 8086:4dc8 by ID; with the DSP turned off the device
+has the HD Audio class and hda still takes it.
+
+Two things that were not obvious:
+
+- DEVC.NSNPEN has to stay set, as the firmware leaves it and Linux keeps
+  it. hda clears it to force snooping; with it clear the DSP ROM takes the
+  first 32 KiB of the image, reaches FW_MANIFEST_LOADED and stops there
+  with no error, every firmware version and key alike. Found by tracing
+  Linux's MMIO on the same machine with mmiotrace and comparing.
+- The playback buffer is cloned by the media add-on, so it is made user
+  mapped only after the kernel has zeroed it (SMAP).
+
+The firmware is not in the tree. When an image builder puts sof-bin's
+community/sof-jsl.ri and LICENCE.Intel in
+data/system/data/firmware/intel/sof/community, the haiku package brings
+them; a copy in non-packaged/data/firmware/intel/sof overrides it.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ build/jam/images/definitions/regular          |    1 +
+ build/jam/packages/Haiku                      |   14 +
+ src/add-ons/kernel/drivers/audio/Jamfile      |    1 +
+ .../kernel/drivers/audio/hda/driver.cpp       |    1 -
+ src/add-ons/kernel/drivers/audio/sof/Jamfile  |   12 +
+ .../kernel/drivers/audio/sof/driver.cpp       |  275 +++
+ src/add-ons/kernel/drivers/audio/sof/driver.h |  247 ++
+ .../kernel/drivers/audio/sof/sof_amp.cpp      |  138 ++
+ .../kernel/drivers/audio/sof/sof_hw.cpp       | 2003 +++++++++++++++++
+ .../kernel/drivers/audio/sof/sof_ipc.h        |  475 ++++
+ .../kernel/drivers/audio/sof/sof_multi.cpp    |  401 ++++
+ .../kernel/drivers/audio/sof/sof_regs.h       |  203 ++
+ .../kernel/drivers/audio/sof/sof_topology.cpp |  538 +++++
+ 13 files changed, 4308 insertions(+), 1 deletion(-)
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/Jamfile
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/driver.cpp
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/driver.h
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/sof_amp.cpp
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/sof_hw.cpp
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/sof_ipc.h
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/sof_multi.cpp
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/sof_regs.h
+ create mode 100644 src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp
+
+diff --git a/build/jam/images/definitions/regular b/build/jam/images/definitions/regular
+index 825903ff3e..9ac76f754c 100644
+--- a/build/jam/images/definitions/regular
++++ b/build/jam/images/definitions/regular
+@@ -288,6 +288,7 @@ SYSTEM_ADD_ONS_DRIVERS_AUDIO +=
+ 	intel_hdmi_lpe@x86,x86_64
+ 	usb_audio
+ 	sis7018
++	sof@x86_64
+ ;
+ 
+ SYSTEM_ADD_ONS_DRIVERS_AUDIO_OLD +=
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+index e7f886d9da..7477fc3138 100644
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -39,6 +39,20 @@ if $(TARGET_ARCH) = arm64 {
+ 	AddFilesToPackage data firmware brcm : $(brcmfmacFirmware) ;
+ }
+ 
++# Sound Open Firmware for the sof driver (Jasper Lake), community signed, from
++# thesofproject/sof-bin, redistributed unmodified with its licence,
++# LICENCE.Intel. It is not in the tree: an image builder puts it there.
++if $(TARGET_ARCH) = x86_64 {
++	local sofDir
++		= [ FDirName $(HAIKU_TOP) data system data firmware intel sof community ] ;
++	local sofFirmware = [ Glob $(sofDir) : sof-jsl.ri LICENCE.Intel ] ;
++	if $(sofFirmware) {
++		sofFirmware = $(sofFirmware:BS:G=sof-firmware) ;
++		SEARCH on $(sofFirmware) = $(sofDir) ;
++		AddFilesToPackage data firmware intel sof community : $(sofFirmware) ;
++	}
++}
++
+ # bootloaders
+ local bootTarget ;
+ for bootTarget in $(HAIKU_BOOT_TARGETS) {
+diff --git a/src/add-ons/kernel/drivers/audio/Jamfile b/src/add-ons/kernel/drivers/audio/Jamfile
+index 471c0d129b..161d073cf2 100644
+--- a/src/add-ons/kernel/drivers/audio/Jamfile
++++ b/src/add-ons/kernel/drivers/audio/Jamfile
+@@ -13,6 +13,7 @@ SubInclude HAIKU_TOP src add-ons kernel drivers audio jh7110_i2stx ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers audio jh7110_pwmdac ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers audio null ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers audio sb16 ;
++SubInclude HAIKU_TOP src add-ons kernel drivers audio sof ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers audio usb ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers audio virtio ;
+ 
+diff --git a/src/add-ons/kernel/drivers/audio/hda/driver.cpp b/src/add-ons/kernel/drivers/audio/hda/driver.cpp
+index c26b44c4aa..5869d3977d 100644
+--- a/src/add-ons/kernel/drivers/audio/hda/driver.cpp
++++ b/src/add-ons/kernel/drivers/audio/hda/driver.cpp
+@@ -29,7 +29,6 @@ static const struct {
+ 	{ 0x8086, 0x02c8},	// 400 Series HD Audio
+ 	{ 0x8086, 0xa0c8},	// 500 Series HD Audio
+ 	{ 0x8086, 0x51c8},	// 600 Series HD Audio
+-	{ 0x8086, 0x4dc8},	// JasperLake HD Audio
+ 	{ 0x8086, 0x43c8},	// Tiger Lake-H HD Audio
+ 	{ 0x8086, 0xa171},	// CM238 HD Audio
+ 	{ 0x8086, 0x3198},	// GeminiLake HD Audio
+diff --git a/src/add-ons/kernel/drivers/audio/sof/Jamfile b/src/add-ons/kernel/drivers/audio/sof/Jamfile
+new file mode 100644
+index 0000000000..776b13f23e
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/Jamfile
+@@ -0,0 +1,12 @@
++SubDir HAIKU_TOP src add-ons kernel drivers audio sof ;
++
++UsePrivateKernelHeaders ;
++UsePrivateHeaders audio ;
++
++KernelAddon sof :
++	driver.cpp
++	sof_amp.cpp
++	sof_hw.cpp
++	sof_multi.cpp
++	sof_topology.cpp
++	;
+diff --git a/src/add-ons/kernel/drivers/audio/sof/driver.cpp b/src/add-ons/kernel/drivers/audio/sof/driver.cpp
+new file mode 100644
+index 0000000000..ce71e98861
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/driver.cpp
+@@ -0,0 +1,275 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * Driver entry points. The PCI device is found and reserved in
++ * init_driver(); the hardware (BARs, interrupt, DSP boot, topology) is
++ * brought up on the first open() and torn down again in free(), so a
++ * failed bring-up can simply be retried by opening the device again.
++ */
++
++
++#include "driver.h"
++
++#include <stdio.h>
++
++
++int32 api_version = B_CUR_DRIVER_API_VERSION;
++
++sof_device gCards[MAX_CARDS];
++uint32 gNumCards;
++pci_module_info* gPci;
++
++
++/*!	Only the Jasper Lake part is listed: the boot path, the IPC register
++	layout, the SSP/topology table and the amp GPIO are all specific to it.
++	(Linux drives 8086:38c8 (ICL-N) with the same jsl_desc, but that one
++	has not been seen with this board, so it is left out.)
++*/
++static const struct {
++	uint16	vendor;
++	uint16	device;
++	const char* name;
++} kSupportedDevices[] = {
++	{ 0x8086, 0x4dc8, "Jasper Lake HD Audio (cAVS 2.0)" },
++};
++
++
++static const char*
++supported_device(const pci_info& info)
++{
++	for (size_t i = 0; i < B_COUNT_OF(kSupportedDevices); i++) {
++		if (info.vendor_id == kSupportedDevices[i].vendor
++			&& info.device_id == kSupportedDevices[i].device)
++			return kSupportedDevices[i].name;
++	}
++	return NULL;
++}
++
++
++extern "C" status_t
++init_hardware(void)
++{
++	pci_module_info* pci;
++	if (get_module(B_PCI_MODULE_NAME, (module_info**)&pci) != B_OK)
++		return ENODEV;
++
++	status_t status = ENODEV;
++	pci_info info;
++	for (int32 i = 0; pci->get_nth_pci_info(i, &info) == B_OK; i++) {
++		if (supported_device(info) != NULL) {
++			status = B_OK;
++			break;
++		}
++	}
++
++	put_module(B_PCI_MODULE_NAME);
++	return status;
++}
++
++
++extern "C" status_t
++init_driver(void)
++{
++	if (get_module(B_PCI_MODULE_NAME, (module_info**)&gPci) != B_OK)
++		return ENODEV;
++
++	gNumCards = 0;
++
++	pci_info info;
++	for (int32 i = 0; gPci->get_nth_pci_info(i, &info) == B_OK
++			&& gNumCards < MAX_CARDS; i++) {
++		const char* name = supported_device(info);
++		if (name == NULL)
++			continue;
++
++		TRACE("found %s %04x:%04x (subsys %04x:%04x) class %02x%02x%02x "
++			"at PCI %u:%u:%u, irq line %u\n", name, info.vendor_id,
++			info.device_id, info.u.h0.subsystem_vendor_id,
++			info.u.h0.subsystem_id, info.class_base, info.class_sub,
++			info.class_api, info.bus, info.device, info.function,
++			info.u.h0.interrupt_line);
++
++		// Linux (hda_dsp_probe_early) refuses class 0x040300 (DSP disabled)
++		if (info.class_base == 0x04 && info.class_sub == 0x03
++			&& info.class_api == 0x00) {
++			ERROR("PCI class 040300: DSP not enabled by firmware, skipping\n");
++			continue;
++		}
++
++		sof_device* dev = &gCards[gNumCards];
++		status_t status = gPci->reserve_device(info.bus, info.device,
++			info.function, DRIVER_NAME, dev);
++		if (status != B_OK) {
++			ERROR("cannot reserve PCI %u:%u:%u (%s); is the hda driver "
++				"holding it? (see NOTES.md, blocking hda)\n", info.bus,
++				info.device, info.function, strerror(status));
++			continue;
++		}
++
++		memset(dev, 0, sizeof(*dev));
++		dev->pci = info;
++		dev->bar0_area = B_ERROR;
++		dev->bar4_area = B_ERROR;
++		dev->play_area = B_ERROR;
++		dev->page_table_area = B_ERROR;
++		dev->amp_gpio_area = B_ERROR;
++		dev->ipc_reply_sem = B_ERROR;
++		dev->fw_ready_sem = B_ERROR;
++		dev->buffer_ready_sem = B_ERROR;
++		for (uint32 s = 0; s < SOF_MAX_STREAMS; s++)
++			dev->streams[s].bdl_area = B_ERROR;
++		mutex_init(&dev->lock, "sof device");
++		mutex_init(&dev->ipc_lock, "sof ipc");
++		B_INITIALIZE_SPINLOCK(&dev->hw_lock);
++		B_INITIALIZE_SPINLOCK(&dev->play_lock);
++
++		char path[B_PATH_NAME_LENGTH];
++		snprintf(path, sizeof(path), DEVFS_PATH_FORMAT, gNumCards);
++		dev->devfs_path = strdup(path);
++		gNumCards++;
++	}
++
++	if (gNumCards == 0) {
++		put_module(B_PCI_MODULE_NAME);
++		return ENODEV;
++	}
++
++	return B_OK;
++}
++
++
++extern "C" void
++uninit_driver(void)
++{
++	for (uint32 i = 0; i < gNumCards; i++) {
++		sof_device* dev = &gCards[i];
++		if (dev->hw_ready)
++			sof_hw_uninit(dev);
++		mutex_destroy(&dev->lock);
++		mutex_destroy(&dev->ipc_lock);
++		gPci->unreserve_device(dev->pci.bus, dev->pci.device,
++			dev->pci.function, DRIVER_NAME, dev);
++		free((void*)dev->devfs_path);
++		dev->devfs_path = NULL;
++	}
++	gNumCards = 0;
++
++	put_module(B_PCI_MODULE_NAME);
++}
++
++
++extern "C" const char**
++publish_devices(void)
++{
++	static const char* devs[MAX_CARDS + 1];
++	uint32 i;
++	for (i = 0; i < gNumCards; i++)
++		devs[i] = gCards[i].devfs_path;
++	devs[i] = NULL;
++	return devs;
++}
++
++
++//	#pragma mark - device hooks
++
++
++static status_t
++sof_open(const char* name, uint32 flags, void** cookie)
++{
++	sof_device* dev = NULL;
++	for (uint32 i = 0; i < gNumCards; i++) {
++		if (strcmp(gCards[i].devfs_path, name) == 0) {
++			dev = &gCards[i];
++			break;
++		}
++	}
++	if (dev == NULL)
++		return ENODEV;
++
++	if (atomic_test_and_set(&dev->opened, 1, 0) != 0)
++		return B_BUSY;
++
++	MutexLocker locker(dev->lock);
++	status_t status = B_OK;
++	if (!dev->hw_ready) {
++		status = sof_hw_init(dev);
++		if (status != B_OK)
++			ERROR("bring-up failed (%s); everything was released, opening "
++				"the device again retries\n", strerror(status));
++	}
++	if (status != B_OK) {
++		atomic_set(&dev->opened, 0);
++		return status;
++	}
++
++	*cookie = dev;
++	return B_OK;
++}
++
++
++static status_t
++sof_read(void* cookie, off_t position, void* buffer, size_t* numBytes)
++{
++	*numBytes = 0;
++	return B_IO_ERROR;
++}
++
++
++static status_t
++sof_write(void* cookie, off_t position, const void* buffer, size_t* numBytes)
++{
++	*numBytes = 0;
++	return B_IO_ERROR;
++}
++
++
++static status_t
++sof_control(void* cookie, uint32 op, void* arg, size_t length)
++{
++	sof_device* dev = (sof_device*)cookie;
++	if (!dev->hw_ready)
++		return B_NO_INIT;
++	return sof_multi_control(dev, op, arg, length);
++}
++
++
++static status_t
++sof_close(void* cookie)
++{
++	sof_device* dev = (sof_device*)cookie;
++	// Wake a thread blocked in buffer_exchange; the real teardown is in free
++	sof_playback_stop(dev);
++	return B_OK;
++}
++
++
++static status_t
++sof_free(void* cookie)
++{
++	sof_device* dev = (sof_device*)cookie;
++	{
++		MutexLocker locker(dev->lock);
++		if (dev->hw_ready)
++			sof_hw_uninit(dev);
++	}
++	atomic_set(&dev->opened, 0);
++	return B_OK;
++}
++
++
++device_hooks gDriverHooks = {
++	sof_open,
++	sof_close,
++	sof_free,
++	sof_control,
++	sof_read,
++	sof_write
++};
++
++
++extern "C" device_hooks*
++find_device(const char* name)
++{
++	return &gDriverHooks;
++}
+diff --git a/src/add-ons/kernel/drivers/audio/sof/driver.h b/src/add-ons/kernel/drivers/audio/sof/driver.h
+new file mode 100644
+index 0000000000..2ae9d86f8e
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/driver.h
+@@ -0,0 +1,247 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * Intel SOF (Sound Open Firmware, IPC3) audio driver for cAVS 2.0
++ * (Jasper Lake). First target: Dell Chromebook 3110, MAX98360A speaker amp
++ * on SSP1.
++ */
++#ifndef _SOF_DRIVER_H_
++#define _SOF_DRIVER_H_
++
++
++#include <KernelExport.h>
++#include <Drivers.h>
++#include <PCI.h>
++
++#include <string.h>
++#include <stdlib.h>
++
++#include <lock.h>
++#include <util/AutoLock.h>
++
++#include <hmulti_audio.h>
++
++#include "sof_ipc.h"
++#include "sof_regs.h"
++
++
++#define DRIVER_NAME			"sof"
++#define DEVFS_PATH_FORMAT	"audio/hmulti/sof/%" B_PRIu32
++#define MAX_CARDS			1
++
++#define SOF_MAX_STREAMS		30
++#define SOF_PLAY_BUFFERS	2	/* double buffer like hda's playback */
++#define SOF_MAX_PLAY_BUFFERS 8
++
++#undef TRACE
++#define TRACE(x...)			dprintf("sof: " x)
++#define ERROR(x...)			dprintf("sof: ERROR: " x)
++
++
++/* One HDA host stream descriptor (BAR0 + 0x80 + 0x20 * index) */
++struct sof_hda_stream {
++	uint32		index;		/* bit in INTCTL/INTSTS/PPCTL/SPBFCCTL */
++	uint32		tag;		/* stream tag (1-based) */
++	bool		playback;
++	bool		opened;
++	bool		running;
++
++	area_id		bdl_area;
++	sof_bdl_entry* bdl;
++	phys_addr_t	bdl_phys;
++	uint32		frags;
++	uint32		bufsize;
++	uint16		format;
++};
++
++
++/* Firmware mailbox windows, offsets into BAR4 */
++struct sof_mailbox {
++	uint32		offset;
++	uint32		size;
++};
++
++
++struct sof_device {
++	pci_info	pci;
++	int32		opened;
++	const char*	devfs_path;
++
++	/* state of the hardware bring-up */
++	bool		hw_ready;
++	mutex		lock;			/* serialises open/control paths */
++
++	area_id		bar0_area;
++	vuint8*		bar0;			/* HDA controller */
++	area_id		bar4_area;
++	vuint8*		bar4;			/* DSP */
++	size_t		bar4_size;
++
++	uint32		pp_cap;			/* offsets in BAR0, 0 if not found */
++	uint32		spib_cap;
++	uint32		drsm_cap;
++
++	uint32		num_capture;
++	uint32		num_playback;
++	uint32		num_streams;
++	sof_hda_stream streams[SOF_MAX_STREAMS];
++
++	uint32		irq;
++	bool		msi;
++	bool		irq_installed;
++	bool		dma_snooping;
++	bool		is_64_bit;
++	spinlock	hw_lock;		/* IRQ vs. thread register sequences */
++
++	/* IPC */
++	mutex		ipc_lock;		/* one TX message at a time */
++	sem_id		ipc_reply_sem;
++	sem_id		fw_ready_sem;
++	volatile bool ipc_waiting;
++	uint8		ipc_reply[SOF_IPC_MSG_MAX_SIZE];
++	uint32		ipc_reply_size;	/* bytes the waiter wants */
++	uint32		ipc_reply_hdr_size;	/* hdr.size the DSP reported */
++	volatile bool fw_ready;
++	volatile bool fw_panic;
++	uint32		panic_code;
++	uint8		rx_msg[SOF_IPC_MSG_MAX_SIZE];
++	uint32		rx_count;
++
++	sof_mailbox	dsp_box;		/* DSP initiated (upbox) */
++	sof_mailbox	host_box;		/* host initiated (downbox) */
++	sof_mailbox	stream_box;
++	sof_mailbox	debug_box;
++	struct sof_ipc_window	fw_windows;
++	bool		have_windows;
++	struct sof_ipc_fw_version fw_version;
++	uint32		fw_abi;
++
++	/* firmware image */
++	uint8*		fw_data;
++	size_t		fw_size;
++	uint32		fw_payload_offset;
++
++	/* boot bookkeeping */
++	uint32		boot_iteration;
++	bool		cores_powered;
++	uint32		cl_rom_error;	/* ROM error code from the last failure */
++
++	/* topology */
++	bool		topology_ready;
++	uint32		volume_db_index[2];	/* index in the 33-step volume table */
++	bool		mute;
++
++	/* playback */
++	sof_hda_stream* play_stream;
++	area_id		play_area;
++	uint8*		play_buffers[SOF_MAX_PLAY_BUFFERS];
++	phys_addr_t	play_phys;
++	uint32		play_num_buffers;
++	uint32		play_buffer_frames;
++	uint32		play_buffer_size;	/* bytes per buffer */
++	uint32		play_channels;
++	uint32		play_sample_size;
++	area_id		page_table_area;
++	uint8*		page_table;
++	phys_addr_t	page_table_phys;
++	bool		pcm_params_sent;
++	bool		pcm_running;
++
++	sem_id		buffer_ready_sem;
++	spinlock	play_lock;
++	volatile bigtime_t	real_time;
++	volatile uint64		frames_count;
++	volatile int32		buffer_cycle;
++	uint32		last_link_frame_position;
++
++	/* speaker amplifier (MAX98360A SD_MODE) */
++	area_id		amp_gpio_area;
++	vuint8*		amp_gpio_page;
++	bool		amp_gpio_ok;
++	bool		amp_on;
++
++	/* BAR accessors */
++	uint32 Read32(uint32 reg) { return *(vuint32*)(bar0 + reg); }
++	uint16 Read16(uint32 reg) { return *(vuint16*)(bar0 + reg); }
++	uint8 Read8(uint32 reg) { return *(bar0 + reg); }
++	void Write32(uint32 reg, uint32 v) { *(vuint32*)(bar0 + reg) = v; }
++	void Write16(uint32 reg, uint16 v) { *(vuint16*)(bar0 + reg) = v; }
++	void Write8(uint32 reg, uint8 v) { *(bar0 + reg) = v; }
++	void Update32(uint32 reg, uint32 mask, uint32 value)
++	{
++		uint32 old = Read32(reg);
++		Write32(reg, (old & ~mask) | (value & mask));
++	}
++	void Update16(uint32 reg, uint16 mask, uint16 value)
++	{
++		uint16 old = Read16(reg);
++		Write16(reg, (old & ~mask) | (value & mask));
++	}
++
++	uint32 DspRead(uint32 reg) { return *(vuint32*)(bar4 + reg); }
++	void DspWrite(uint32 reg, uint32 v) { *(vuint32*)(bar4 + reg) = v; }
++	void DspUpdate(uint32 reg, uint32 mask, uint32 value)
++	{
++		uint32 old = DspRead(reg);
++		DspWrite(reg, (old & ~mask) | (value & mask));
++	}
++	/* "forced" update: always write, used for write-1-to-clear bits */
++	void DspUpdateForced(uint32 reg, uint32 mask, uint32 value)
++	{
++		uint32 old = DspRead(reg);
++		DspWrite(reg, (old & ~mask) | (value & mask));
++	}
++};
++
++
++/* driver.cpp */
++extern pci_module_info* gPci;
++extern sof_device gCards[MAX_CARDS];
++extern uint32 gNumCards;
++extern device_hooks gDriverHooks;
++
++/* sof_hw.cpp: controller, DSP boot, IPC, streams */
++status_t sof_hw_init(sof_device* dev);
++void sof_hw_uninit(sof_device* dev);
++int32 sof_interrupt_handler(void* data);
++status_t sof_ipc_tx(sof_device* dev, const void* msg, size_t size,
++	void* reply, size_t replySize, const char* what);
++area_id sof_alloc_dma(sof_device* dev, const char* name, size_t size,
++	void** _virt, phys_addr_t* _phys, bool below4G,
++	bool userAccessible = false);
++uint32 sof_pci_read(sof_device* dev, uint8 reg, uint8 size);
++void sof_pci_update(sof_device* dev, uint8 reg, uint32 mask, uint32 value,
++	uint8 size);
++
++sof_hda_stream* sof_stream_get(sof_device* dev, bool playback, uint32 skipTag);
++void sof_stream_put(sof_device* dev, sof_hda_stream* stream);
++status_t sof_stream_hw_params(sof_device* dev, sof_hda_stream* stream,
++	phys_addr_t buffer, uint32 bufsize, uint32 periodBytes, uint16 format,
++	bool ioc);
++status_t sof_stream_trigger(sof_device* dev, sof_hda_stream* stream,
++	bool start);
++void sof_stream_spib_config(sof_device* dev, sof_hda_stream* stream,
++	bool enable, uint32 size);
++void sof_stream_cleanup(sof_device* dev, sof_hda_stream* stream);
++
++/* sof_topology.cpp: hard-coded IPC3 speaker pipeline */
++status_t sof_topology_setup(sof_device* dev);
++status_t sof_topology_set_volume(sof_device* dev);
++status_t sof_pcm_open(sof_device* dev);
++status_t sof_pcm_start(sof_device* dev);
++status_t sof_pcm_stop(sof_device* dev);
++void sof_pcm_close(sof_device* dev);
++extern const uint32 kSofVolumeTable[33];
++
++/* sof_amp.cpp */
++status_t sof_speaker_amp_init(sof_device* dev);
++void sof_speaker_amp_enable(sof_device* dev, bool on);
++void sof_speaker_amp_uninit(sof_device* dev);
++
++/* sof_multi.cpp */
++status_t sof_multi_control(sof_device* dev, uint32 op, void* arg, size_t len);
++void sof_playback_stop(sof_device* dev);
++
++
++#endif	/* _SOF_DRIVER_H_ */
+diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_amp.cpp b/src/add-ons/kernel/drivers/audio/sof/sof_amp.cpp
+new file mode 100644
+index 0000000000..3f228fc29c
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/sof_amp.cpp
+@@ -0,0 +1,138 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * Speaker amplifier enable for the MAX98360A on the Dell Chromebook 3110.
++ *
++ * The amp's SD_MODE pin is a plain GPIO output: ACPI
++ * \_SB.PCI0.HDAS.MAXM._CRS has GpioIo (output) pin 209 on \_SB.PCI0.GPIO
++ * (INT34C8, Jasper Lake pinctrl). Linux pinctrl-jasperlake maps GPIO 209
++ * to GPP_D17 (ISH_GP_4), community 1, pad 41 of that community.
++ *
++ * Values read on the device:
++ *   community 1 MMIO     0xFD6D0000 (64 KiB, \_SB.PCI0.GPIO._CRS)
++ *   REVID (+0x00)        0x00940000 -> 4 dwords (16 bytes) per pad
++ *   PADBAR (+0x0C)       0x600
++ *   PADCFG0 of pad 41    0xFD6D0890 = 0x84000200
++ *                        (GPIO mode, TX enabled, RX disabled, TXSTATE 0,
++ *                         i.e. amp in shutdown)
++ *   PADCFGLOCK (+0x80..) 0 (unlocked)
++ *
++ * Bit 0 of PADCFG0 is GPIOTXSTATE: 1 enables the amp. It is only touched
++ * when the PCI id is 8086:4dc8 and the register looks exactly as expected.
++ * These constants are board specific; a proper driver would take them from
++ * ACPI (_CRS of the MAXM device) instead.
++ */
++
++
++#include "driver.h"
++
++
++//	#pragma mark - board constants (Dell Chromebook 3110, ACPI MX98360A)
++
++
++static const uint16 kAmpPciVendor			= 0x8086;
++static const uint16 kAmpPciDevice			= 0x4dc8;
++static const phys_addr_t kGpioCommunity1Base = 0xfd6d0000;
++static const uint32 kGpioPadBarOffset		= 0x0c;
++static const uint32 kGpioPadBarExpected		= 0x600;
++static const uint32 kGpioPadIndex			= 41;	/* GPP_D17, GPIO 209 */
++static const uint32 kGpioPadStride			= 16;	/* REVID 0x94: 4 dwords */
++static const uint32 kPadCfg0Offset			= kGpioPadBarExpected
++	+ kGpioPadIndex * kGpioPadStride;					/* 0x890 */
++static const uint32 kPadCfg0Expected		= 0x84000200;
++static const uint32 kPadCfg0TxState			= 1u << 0;
++
++
++static vuint32*
++padcfg0(sof_device* dev)
++{
++	return (vuint32*)(dev->amp_gpio_page + (kPadCfg0Offset & (B_PAGE_SIZE - 1)));
++}
++
++
++status_t
++sof_speaker_amp_init(sof_device* dev)
++{
++	dev->amp_gpio_ok = false;
++	dev->amp_on = false;
++
++	if (dev->pci.vendor_id != kAmpPciVendor
++		|| dev->pci.device_id != kAmpPciDevice) {
++		TRACE("amp: not the Dell Chromebook 3110 audio device, no amp GPIO\n");
++		return B_NOT_SUPPORTED;
++	}
++
++	// PADBAR and PADCFG0 of pad 41 are in the first page of the community
++	static_assert(kPadCfg0Offset < B_PAGE_SIZE, "pad outside first page");
++	void* virt;
++	dev->amp_gpio_area = map_physical_memory("sof amp gpio",
++		kGpioCommunity1Base, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
++		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
++	if (dev->amp_gpio_area < 0) {
++		ERROR("amp: cannot map GPIO community 1 at 0x%" B_PRIxPHYSADDR ": %s\n",
++			kGpioCommunity1Base, strerror(dev->amp_gpio_area));
++		return dev->amp_gpio_area;
++	}
++	dev->amp_gpio_page = (vuint8*)virt;
++
++	uint32 padBar = *(vuint32*)(dev->amp_gpio_page + kGpioPadBarOffset);
++	uint32 value = *padcfg0(dev);
++	TRACE("amp: GPIO community 1 PADBAR 0x%" B_PRIx32 ", PADCFG0[41] at 0x%"
++		B_PRIxPHYSADDR " = 0x%08" B_PRIx32 "\n", padBar,
++		kGpioCommunity1Base + kPadCfg0Offset, value);
++
++	if (padBar != kGpioPadBarExpected
++		|| (value & ~kPadCfg0TxState) != kPadCfg0Expected) {
++		ERROR("amp: unexpected GPIO state (PADBAR 0x%" B_PRIx32 ", want 0x%"
++			B_PRIx32 "; PADCFG0 0x%08" B_PRIx32 ", want 0x%08" B_PRIx32
++			" ignoring bit 0); not touching the amp GPIO\n", padBar,
++			kGpioPadBarExpected, value, kPadCfg0Expected);
++		delete_area(dev->amp_gpio_area);
++		dev->amp_gpio_area = B_ERROR;
++		dev->amp_gpio_page = NULL;
++		return B_ERROR;
++	}
++
++	dev->amp_gpio_ok = true;
++	// make sure it starts in shutdown
++	if ((value & kPadCfg0TxState) != 0)
++		*padcfg0(dev) = value & ~kPadCfg0TxState;
++	return B_OK;
++}
++
++
++void
++sof_speaker_amp_enable(sof_device* dev, bool on)
++{
++	if (!dev->amp_gpio_ok || dev->amp_gpio_page == NULL)
++		return;
++
++	uint32 value = *padcfg0(dev);
++	if ((value & ~kPadCfg0TxState) != kPadCfg0Expected) {
++		ERROR("amp: PADCFG0 changed to 0x%08" B_PRIx32 ", skipping %s\n",
++			value, on ? "enable" : "disable");
++		return;
++	}
++	uint32 newValue = on ? (value | kPadCfg0TxState)
++		: (value & ~kPadCfg0TxState);
++	if (newValue != value)
++		*padcfg0(dev) = newValue;
++	if (on != dev->amp_on) {
++		TRACE("amp: %s (PADCFG0 0x%08" B_PRIx32 " -> 0x%08" B_PRIx32 ")\n",
++			on ? "enabled" : "shutdown", value, *padcfg0(dev));
++	}
++	dev->amp_on = on;
++}
++
++
++void
++sof_speaker_amp_uninit(sof_device* dev)
++{
++	sof_speaker_amp_enable(dev, false);
++	if (dev->amp_gpio_area >= 0)
++		delete_area(dev->amp_gpio_area);
++	dev->amp_gpio_area = B_ERROR;
++	dev->amp_gpio_page = NULL;
++	dev->amp_gpio_ok = false;
++}
+diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_hw.cpp b/src/add-ons/kernel/drivers/audio/sof/sof_hw.cpp
+new file mode 100644
+index 0000000000..c22c731e0f
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/sof_hw.cpp
+@@ -0,0 +1,2003 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * HD Audio controller setup, cAVS DSP cold boot, IPC3 transport and HDA
++ * host stream handling. The sequences follow Linux sound/soc/sof/intel/
++ * (hda.c, hda-ctrl.c, hda-dsp.c, hda-loader.c, hda-stream.c, cnl.c,
++ * hda-ipc.c) and sound/soc/sof/ipc3.c; the function names say which Linux
++ * function a step corresponds to.
++ */
++
++
++#include "driver.h"
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <stdio.h>
++#include <unistd.h>
++
++#include <vm/vm.h>
++
++
++/* The intel-signed image first, then the community-signed one (Chromebooks).
++   A copy in non-packaged overrides the one the system package brings. */
++static const char* const kSignedFirmware[] = {
++	"/boot/system/non-packaged/data/firmware/intel/sof/sof-jsl.ri",
++	"/boot/system/data/firmware/intel/sof/sof-jsl.ri",
++	NULL
++};
++static const char* const kCommunityFirmware[] = {
++	"/boot/system/non-packaged/data/firmware/intel/sof/community/sof-jsl.ri",
++	"/boot/system/data/firmware/intel/sof/community/sof-jsl.ri",
++	NULL
++};
++
++/* jsl_chip_info (cnl.c) */
++#define JSL_CORES_NUM				2
++#define JSL_INIT_CORE_MASK			0x1
++#define JSL_HOST_MANAGED_CORES_MASK	0x3
++#define JSL_ROM_INIT_TIMEOUT_MS		300
++
++#define SOF_MAX_FW_SIZE				(4 * 1024 * 1024)
++
++
++//	#pragma mark - helpers
++
++
++uint32
++sof_pci_read(sof_device* dev, uint8 reg, uint8 size)
++{
++	const pci_info& p = dev->pci;
++	return gPci->read_pci_config(p.bus, p.device, p.function, reg, size);
++}
++
++
++void
++sof_pci_update(sof_device* dev, uint8 reg, uint32 mask, uint32 value,
++	uint8 size)
++{
++	const pci_info& p = dev->pci;
++	uint32 old = gPci->read_pci_config(p.bus, p.device, p.function, reg, size);
++	gPci->write_pci_config(p.bus, p.device, p.function, reg, size,
++		(old & ~mask) | (value & mask));
++}
++
++
++/*!	snd_sof_dsp_read_poll_timeout() on BAR4: waits until
++	(reg & mask) == want. Returns the last value read in \a _last.
++*/
++static bool
++dsp_poll(sof_device* dev, uint32 reg, uint32 mask, uint32 want,
++	bigtime_t timeout, uint32* _last = NULL,
++	bigtime_t interval = HDA_DSP_REG_POLL_INTERVAL_US)
++{
++	bigtime_t end = system_time() + timeout;
++	uint32 value;
++	while (true) {
++		value = dev->DspRead(reg);
++		if ((value & mask) == want)
++			break;
++		if (system_time() > end) {
++			value = dev->DspRead(reg);
++			if ((value & mask) == want)
++				break;
++			if (_last != NULL)
++				*_last = value;
++			return false;
++		}
++		snooze(interval);
++	}
++	if (_last != NULL)
++		*_last = value;
++	return true;
++}
++
++
++//!	The same on BAR0 (HDA registers).
++static bool
++hda_poll(sof_device* dev, uint32 reg, uint32 mask, uint32 want,
++	bigtime_t timeout, uint32* _last = NULL, bigtime_t interval = 20)
++{
++	bigtime_t end = system_time() + timeout;
++	uint32 value;
++	while (true) {
++		value = dev->Read32(reg);
++		if ((value & mask) == want)
++			break;
++		if (system_time() > end) {
++			value = dev->Read32(reg);
++			if ((value & mask) == want)
++				break;
++			if (_last != NULL)
++				*_last = value;
++			return false;
++		}
++		snooze(interval);
++	}
++	if (_last != NULL)
++		*_last = value;
++	return true;
++}
++
++
++static void
++mmio_read(sof_device* dev, uint32 offset, void* _dst, size_t size)
++{
++	uint8* dst = (uint8*)_dst;
++	size_t i = 0;
++	for (; i + 4 <= size; i += 4) {
++		uint32 v = dev->DspRead(offset + i);
++		memcpy(dst + i, &v, 4);
++	}
++	if (i < size) {
++		uint32 v = dev->DspRead(offset + i);
++		memcpy(dst + i, &v, size - i);
++	}
++}
++
++
++static void
++mmio_write(sof_device* dev, uint32 offset, const void* _src, size_t size)
++{
++	const uint8* src = (const uint8*)_src;
++	size_t i = 0;
++	for (; i + 4 <= size; i += 4) {
++		uint32 v;
++		memcpy(&v, src + i, 4);
++		dev->DspWrite(offset + i, v);
++	}
++	if (i < size) {
++		uint32 v = 0;
++		memcpy(&v, src + i, size - i);
++		dev->DspWrite(offset + i, v);
++	}
++}
++
++
++area_id
++sof_alloc_dma(sof_device* dev, const char* name, size_t size, void** _virt,
++	phys_addr_t* _phys, bool below4G, bool userAccessible)
++{
++	size = (size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
++	void* virt;
++	area_id area = create_area(name, &virt, B_ANY_KERNEL_ADDRESS, size,
++		dev->is_64_bit && !below4G ? B_CONTIGUOUS : B_32_BIT_CONTIGUOUS,
++		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
++	if (area < 0) {
++		ERROR("create_area(%s, %lu) failed: %s\n", name, size,
++			strerror(area));
++		return area;
++	}
++	physical_entry pe;
++	status_t status = get_memory_map(virt, size, &pe, 1);
++	if (status != B_OK) {
++		delete_area(area);
++		return status;
++	}
++	// The playback buffer stays write-back, as hda's: the media add-on
++	// clones it, and the controller snoops what the host DMA reads from it.
++	if (!dev->dma_snooping && !userAccessible)
++		vm_set_area_memory_type(area, pe.address, B_UNCACHED_MEMORY);
++	memset(virt, 0, size);
++	if (userAccessible) {
++		// The media add-on clones this area into its team. Zero it first:
++		// once the pages are user mapped, a kernel write to them is a SMAP
++		// violation.
++		set_area_protection(area, B_READ_AREA | B_WRITE_AREA
++			| B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
++	}
++	*_virt = virt;
++	*_phys = pe.address;
++	return area;
++}
++
++
++static const char*
++rom_error_text(uint32 code)
++{
++	switch (code) {
++		case HDA_DSP_ROM_CSE_ERROR: return "cse error";
++		case HDA_DSP_ROM_CSE_WRONG_RESPONSE: return "cse wrong response";
++		case HDA_DSP_ROM_IMR_TO_SMALL: return "IMR too small";
++		case HDA_DSP_ROM_BASE_FW_NOT_FOUND: return "base fw not found";
++		case HDA_DSP_ROM_CSE_VALIDATION_FAILED:
++			return "signature verification failed";
++		case HDA_DSP_ROM_IPC_FATAL_ERROR: return "ipc fatal error";
++		case HDA_DSP_ROM_L2_CACHE_ERROR: return "L2 cache error";
++		case HDA_DSP_ROM_LOAD_OFFSET_TO_SMALL: return "load offset too small";
++		case HDA_DSP_ROM_API_PTR_INVALID: return "API ptr invalid";
++		case HDA_DSP_ROM_BASEFW_INCOMPAT: return "base fw incompatible";
++		case 0: return "none";
++	}
++	return "?";
++}
++
++
++static const char*
++rom_state_text(uint32 state)
++{
++	switch (state) {
++		case 0x0: return "INIT";
++		case 0x1: return "INIT_DONE";
++		case 0x2: return "CSE_MANIFEST_LOADED";
++		case 0x3: return "FW_MANIFEST_LOADED";
++		case 0x4: return "FW_FW_LOADED";
++		case 0x5: return "FW_ENTERED";
++		case 0x6: return "VERIFY_FEATURE_MASK";
++		case 0x7: return "GET_LOAD_OFFSET";
++		case 0x8: return "FETCH_ROM_EXT";
++		case 0x9: return "FETCH_ROM_EXT_DONE";
++		case 0x10: return "CSE_IMR_REQUEST";
++		case 0x11: return "CSE_IMR_GRANTED";
++		case 0x12: return "CSE_VALIDATE_IMAGE_REQUEST";
++		case 0x13: return "CSE_IMAGE_VALIDATED";
++		case 0x20: return "CSE_IPC_IFACE_INIT";
++		case 0x21: return "CSE_IPC_RESET_PHASE_1";
++		case 0x22: return "CSE_IPC_OPERATIONAL_ENTRY";
++		case 0x23: return "CSE_IPC_OPERATIONAL";
++		case 0x24: return "CSE_IPC_DOWN";
++	}
++	return "?";
++}
++
++
++/*!	A compact version of snd_sof_dsp_dbg_dump()/hda_dsp_dump(): everything
++	needed to tell from the syslog where a boot stopped.
++*/
++static void
++sof_dump(sof_device* dev, const char* why)
++{
++	if (dev->bar4 == NULL)
++		return;
++
++	uint32 status = dev->DspRead(HDA_DSP_SRAM_REG_ROM_STATUS);
++	uint32 error = dev->DspRead(HDA_DSP_SRAM_REG_ROM_ERROR);
++	dprintf("sof: --- dump: %s (boot iteration %" B_PRIu32 "/%d) ---\n", why,
++		dev->boot_iteration, HDA_FW_BOOT_ATTEMPTS);
++	dprintf("sof:   ROM status 0x%08" B_PRIx32 ": state 0x%" B_PRIx32 " (%s), "
++		"wait %" B_PRIu32 ", module %" B_PRIu32 "%s\n", status,
++		FSR_TO_STATE_CODE(status), rom_state_text(FSR_TO_STATE_CODE(status)),
++		FSR_TO_WAIT_STATE_CODE(status), FSR_TO_MODULE_CODE(status),
++		(status & FSR_HALTED) != 0 ? ", HALTED" : "");
++	dprintf("sof:   ROM/FW error code 0x%08" B_PRIx32 " (%s), trace ptr "
++		"0x%08" B_PRIx32 "\n", error, rom_error_text(error),
++		dev->DspRead(HDA_DSP_SRAM_REG_FW_TRACEP));
++	dprintf("sof:   ADSPCS 0x%08" B_PRIx32 " ADSPIC 0x%08" B_PRIx32
++		" ADSPIS 0x%08" B_PRIx32 "\n", dev->DspRead(HDA_DSP_REG_ADSPCS),
++		dev->DspRead(HDA_DSP_REG_ADSPIC), dev->DspRead(HDA_DSP_REG_ADSPIS));
++	dprintf("sof:   HIPCIDR 0x%08" B_PRIx32 " HIPCIDA 0x%08" B_PRIx32
++		" HIPCIDD 0x%08" B_PRIx32 "\n", dev->DspRead(CNL_DSP_REG_HIPCIDR),
++		dev->DspRead(CNL_DSP_REG_HIPCIDA), dev->DspRead(CNL_DSP_REG_HIPCIDD));
++	dprintf("sof:   HIPCTDR 0x%08" B_PRIx32 " HIPCTDA 0x%08" B_PRIx32
++		" HIPCTDD 0x%08" B_PRIx32 " HIPCCTL 0x%08" B_PRIx32 "\n",
++		dev->DspRead(CNL_DSP_REG_HIPCTDR), dev->DspRead(CNL_DSP_REG_HIPCTDA),
++		dev->DspRead(CNL_DSP_REG_HIPCTDD), dev->DspRead(CNL_DSP_REG_HIPCCTL));
++	if (dev->bar0 != NULL) {
++		dprintf("sof:   GCTL 0x%08" B_PRIx32 " INTCTL 0x%08" B_PRIx32
++			" INTSTS 0x%08" B_PRIx32 "\n", dev->Read32(SOF_HDA_GCTL),
++			dev->Read32(SOF_HDA_INTCTL), dev->Read32(SOF_HDA_INTSTS));
++		if (dev->pp_cap != 0) {
++			dprintf("sof:   PPCTL 0x%08" B_PRIx32 " PPSTS 0x%08" B_PRIx32 "\n",
++				dev->Read32(dev->pp_cap + SOF_HDA_REG_PP_PPCTL),
++				dev->Read32(dev->pp_cap + SOF_HDA_REG_PP_PPSTS));
++		}
++		for (uint32 i = 0; i < dev->num_streams; i++) {
++			if (!dev->streams[i].opened)
++				continue;
++			uint32 sd = SOF_STREAM_SD_OFFSET(i);
++			dprintf("sof:   stream %" B_PRIu32 " (tag %" B_PRIu32 "): CTL/STS "
++				"0x%08" B_PRIx32 " LPIB 0x%08" B_PRIx32 " CBL 0x%08" B_PRIx32
++				" LVI %u FMT 0x%04x\n", i, dev->streams[i].tag,
++				dev->Read32(sd + SOF_HDA_SD_CTL),
++				dev->Read32(sd + SOF_HDA_SD_LPIB),
++				dev->Read32(sd + SOF_HDA_SD_CBL),
++				dev->Read16(sd + SOF_HDA_SD_LVI),
++				dev->Read16(sd + SOF_HDA_SD_FORMAT));
++		}
++	}
++	// first words of the mailbox window: FW status, trace pointer, panic
++	// information end up here
++	uint32 words[8];
++	mmio_read(dev, HDA_DSP_MBOX_OFFSET, words, sizeof(words));
++	dprintf("sof:   window0: %08" B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32
++		" %08" B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32 " %08" B_PRIx32
++		" %08" B_PRIx32 "\n", words[0], words[1], words[2], words[3],
++		words[4], words[5], words[6], words[7]);
++}
++
++
++//	#pragma mark - HDA controller (hda-ctrl.c)
++
++
++//!	hda_dsp_ctrl_link_reset()
++static status_t
++ctrl_link_reset(sof_device* dev, bool reset)
++{
++	uint32 value = reset ? 0 : SOF_HDA_GCTL_RESET;
++	dev->Update32(SOF_HDA_GCTL, SOF_HDA_GCTL_RESET, value);
++	uint32 gctl;
++	if (!hda_poll(dev, SOF_HDA_GCTL, SOF_HDA_GCTL_RESET, value,
++			HDA_DSP_CTRL_RESET_TIMEOUT_US, &gctl, 500)) {
++		ERROR("failed to %s HDA controller, GCTL 0x%08" B_PRIx32 "\n",
++			reset ? "reset" : "un-reset", gctl);
++		return B_TIMED_OUT;
++	}
++	return B_OK;
++}
++
++
++//!	hda_dsp_ctrl_get_caps()
++static status_t
++ctrl_get_caps(sof_device* dev)
++{
++	// one reset cycle is needed on some parts before reading capabilities
++	status_t status = ctrl_link_reset(dev, true);
++	if (status == B_OK)
++		status = ctrl_link_reset(dev, false);
++	if (status != B_OK)
++		return status;
++
++	uint32 offset = dev->Read32(SOF_HDA_LLCH) & SOF_HDA_CAP_NEXT_MASK;
++	int count = 0;
++	while (offset != 0 && count++ <= SOF_HDA_MAX_CAPS) {
++		uint32 cap = dev->Read32(offset);
++		if (cap == 0xffffffff) {
++			ERROR("invalid capability read at 0x%" B_PRIx32 "\n", offset);
++			break;
++		}
++		uint32 feature = (cap & SOF_HDA_CAP_ID_MASK) >> SOF_HDA_CAP_ID_SHIFT;
++		switch (feature) {
++			case SOF_HDA_PP_CAP_ID:
++				dev->pp_cap = offset;
++				TRACE("  PP (DSP) capability at 0x%" B_PRIx32 "\n", offset);
++				break;
++			case SOF_HDA_SPIB_CAP_ID:
++				dev->spib_cap = offset;
++				TRACE("  SPIB capability at 0x%" B_PRIx32 "\n", offset);
++				break;
++			case SOF_HDA_DRSM_CAP_ID:
++				dev->drsm_cap = offset;
++				TRACE("  DRSM capability at 0x%" B_PRIx32 "\n", offset);
++				break;
++			case SOF_HDA_GTS_CAP_ID:
++				TRACE("  GTS capability at 0x%" B_PRIx32 "\n", offset);
++				break;
++			case SOF_HDA_ML_CAP_ID:
++				TRACE("  ML capability at 0x%" B_PRIx32 "\n", offset);
++				break;
++			default:
++				TRACE("  capability %" B_PRIu32 " at 0x%" B_PRIx32 "\n",
++					feature, offset);
++				break;
++		}
++		offset = cap & SOF_HDA_CAP_NEXT_MASK;
++	}
++
++	if (dev->pp_cap == 0) {
++		ERROR("no processing pipe capability: no DSP behind this "
++			"controller\n");
++		return ENODEV;
++	}
++	if (dev->spib_cap == 0)
++		ERROR("no SPIB capability; the code loader needs it\n");
++	return B_OK;
++}
++
++
++static void
++ctrl_misc_clock_gating(sof_device* dev, bool enable)
++{
++	sof_pci_update(dev, PCI_CGCTL, PCI_CGCTL_MISCBDCGE,
++		enable ? PCI_CGCTL_MISCBDCGE : 0, 1);
++}
++
++
++//!	hda_dsp_ctrl_clock_power_gating()
++static void
++ctrl_clock_power_gating(sof_device* dev, bool enable)
++{
++	sof_pci_update(dev, PCI_CGCTL, PCI_CGCTL_ADSPDCGE,
++		enable ? PCI_CGCTL_ADSPDCGE : 0, 1);
++	// DMI L1 stays disabled: Linux turns it off for every stream that is
++	// not DMI L1 compatible (the code loader is not) and then never turns
++	// it back on (hda->l1_disabled).
++	if (!enable)
++		dev->Update32(SOF_HDA_VS_EM2, SOF_HDA_VS_EM2_L1SEN, 0);
++	sof_pci_update(dev, PCI_PGCTL, PCI_PGCTL_ADSPPGD,
++		enable ? 0 : PCI_PGCTL_ADSPPGD, 1);
++}
++
++
++//!	hda_dsp_ctrl_init_chip() without the codec (CORB/RIRB) part
++static status_t
++ctrl_init_chip(sof_device* dev)
++{
++	ctrl_misc_clock_gating(dev, false);
++
++	// clear WAKE_STS if not in reset
++	if ((dev->Read32(SOF_HDA_GCTL) & SOF_HDA_GCTL_RESET) != 0)
++		dev->Write16(SOF_HDA_WAKESTS, SOF_HDA_WAKESTS_INT_MASK);
++
++	status_t status = ctrl_link_reset(dev, true);
++	if (status == B_OK) {
++		snooze(1000);
++		status = ctrl_link_reset(dev, false);
++	}
++	if (status != B_OK) {
++		ctrl_misc_clock_gating(dev, true);
++		return status;
++	}
++	snooze(1200);
++
++	dev->Update32(SOF_HDA_GCTL, SOF_HDA_GCTL_UNSOL, SOF_HDA_GCTL_UNSOL);
++
++	for (uint32 i = 0; i < dev->num_streams; i++) {
++		dev->Write8(SOF_STREAM_SD_OFFSET(i) + SOF_HDA_SD_STS,
++			SOF_HDA_CL_DMA_SD_INT_MASK);
++	}
++	dev->Write16(SOF_HDA_WAKESTS, SOF_HDA_WAKESTS_INT_MASK);
++	dev->Write8(SOF_HDA_RIRBSTS, 0x05);
++	dev->Write32(SOF_HDA_INTSTS, SOF_HDA_INT_CTRL_EN | SOF_HDA_INT_ALL_STREAM);
++
++	dev->Update32(SOF_HDA_INTCTL, SOF_HDA_INT_CTRL_EN | SOF_HDA_INT_GLOBAL_EN,
++		SOF_HDA_INT_CTRL_EN | SOF_HDA_INT_GLOBAL_EN);
++
++	ctrl_misc_clock_gating(dev, true);
++	TRACE("controller reset done, GCTL 0x%08" B_PRIx32 " INTCTL 0x%08"
++		B_PRIx32 "\n", dev->Read32(SOF_HDA_GCTL), dev->Read32(SOF_HDA_INTCTL));
++	return B_OK;
++}
++
++
++//!	hda_dsp_ctrl_stop_chip()
++static void
++ctrl_stop_chip(sof_device* dev)
++{
++	for (uint32 i = 0; i < dev->num_streams; i++) {
++		dev->Update32(SOF_STREAM_SD_OFFSET(i) + SOF_HDA_SD_CTL,
++			SOF_HDA_CL_DMA_SD_INT_MASK | SOF_HDA_SD_CTL_STS_BYTE, 0);
++	}
++	dev->Update32(SOF_HDA_INTCTL, SOF_HDA_INT_ALL_STREAM, 0);
++	dev->Update32(SOF_HDA_INTCTL, SOF_HDA_INT_CTRL_EN | SOF_HDA_INT_GLOBAL_EN,
++		0);
++	for (uint32 i = 0; i < dev->num_streams; i++) {
++		dev->Write8(SOF_STREAM_SD_OFFSET(i) + SOF_HDA_SD_STS,
++			SOF_HDA_CL_DMA_SD_INT_MASK);
++	}
++	dev->Write16(SOF_HDA_WAKESTS, SOF_HDA_WAKESTS_INT_MASK);
++	dev->Write8(SOF_HDA_RIRBSTS, 0x05);
++	dev->Write32(SOF_HDA_INTSTS, SOF_HDA_INT_CTRL_EN | SOF_HDA_INT_ALL_STREAM);
++}
++
++
++static void
++ctrl_ppcap_enable(sof_device* dev, bool enable)
++{
++	if (dev->pp_cap == 0)
++		return;
++	dev->Update32(dev->pp_cap + SOF_HDA_REG_PP_PPCTL, SOF_HDA_PPCTL_GPROCEN,
++		enable ? SOF_HDA_PPCTL_GPROCEN : 0);
++}
++
++
++static void
++ctrl_ppcap_int_enable(sof_device* dev, bool enable)
++{
++	if (dev->pp_cap == 0)
++		return;
++	dev->Update32(dev->pp_cap + SOF_HDA_REG_PP_PPCTL, SOF_HDA_PPCTL_PIE,
++		enable ? SOF_HDA_PPCTL_PIE : 0);
++}
++
++
++//	#pragma mark - HDA host streams (hda-stream.c)
++
++
++/*!	_hda_dsp_stream_get(): first unused stream of that direction, skipping
++	the one with tag \a skipTag (0 to skip none).
++*/
++sof_hda_stream*
++sof_stream_get(sof_device* dev, bool playback, uint32 skipTag)
++{
++	for (uint32 i = 0; i < dev->num_streams; i++) {
++		sof_hda_stream* s = &dev->streams[i];
++		if (s->playback != playback || s->opened || s->tag == skipTag)
++			continue;
++		if (s->bdl_area < 0) {
++			void* virt;
++			char name[32];
++			snprintf(name, sizeof(name), "sof bdl %" B_PRIu32, i);
++			s->bdl_area = sof_alloc_dma(dev, name, B_PAGE_SIZE, &virt,
++				&s->bdl_phys, false);
++			if (s->bdl_area < 0)
++				return NULL;
++			s->bdl = (sof_bdl_entry*)virt;
++		}
++		s->opened = true;
++		// DMI L1 is not allowed for streams that are not L1 compatible
++		dev->Update32(SOF_HDA_VS_EM2, SOF_HDA_VS_EM2_L1SEN, 0);
++		return s;
++	}
++	ERROR("no free %s stream\n", playback ? "playback" : "capture");
++	return NULL;
++}
++
++
++void
++sof_stream_put(sof_device* dev, sof_hda_stream* stream)
++{
++	if (stream != NULL)
++		stream->opened = false;
++}
++
++
++//!	hda_dsp_stream_reset()
++static status_t
++stream_reset(sof_device* dev, sof_hda_stream* stream)
++{
++	uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++	dev->Update32(sd, SOF_HDA_SD_CTL_SRST | SOF_HDA_SD_CTL_STS_BYTE,
++		SOF_HDA_SD_CTL_SRST);
++	if (!hda_poll(dev, sd, SOF_HDA_SD_CTL_SRST, SOF_HDA_SD_CTL_SRST, 3000)) {
++		ERROR("timeout entering stream %" B_PRIu32 " reset\n", stream->index);
++		return B_TIMED_OUT;
++	}
++	dev->Update32(sd, SOF_HDA_SD_CTL_SRST | SOF_HDA_SD_CTL_STS_BYTE, 0);
++	spin(3);
++	if (!hda_poll(dev, sd, SOF_HDA_SD_CTL_SRST, 0, 3000)) {
++		ERROR("timeout leaving stream %" B_PRIu32 " reset\n", stream->index);
++		return B_TIMED_OUT;
++	}
++	return B_OK;
++}
++
++
++static status_t
++stream_wait_stopped(sof_device* dev, sof_hda_stream* stream)
++{
++	uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++	dev->Update32(sd, SOF_HDA_CL_DMA_SD_INT_MASK | SOF_HDA_SD_CTL_DMA_START
++		| SOF_HDA_SD_CTL_STS_BYTE, 0);
++	uint32 ctl;
++	if (!hda_poll(dev, sd, SOF_HDA_SD_CTL_DMA_START, 0, 10000, &ctl)) {
++		ERROR("stream %" B_PRIu32 " does not stop, CTL 0x%08" B_PRIx32 "\n",
++			stream->index, ctl);
++		return B_TIMED_OUT;
++	}
++	dev->Write8(sd + SOF_HDA_SD_STS, SOF_HDA_CL_DMA_SD_INT_MASK);
++	return B_OK;
++}
++
++
++/*!	hda_dsp_stream_hw_params() + hda_dsp_stream_setup_bdl(). With
++	\a periodBytes 0 the (contiguous) buffer is split into two BDL entries,
++	which is what Linux does for the code loader.
++*/
++status_t
++sof_stream_hw_params(sof_device* dev, sof_hda_stream* stream,
++	phys_addr_t buffer, uint32 bufsize, uint32 periodBytes, uint16 format,
++	bool ioc)
++{
++	uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++	uint32 mask = 1u << stream->index;
++
++	// decouple host and link DMA, the DSP is in use
++	dev->Update32(dev->pp_cap + SOF_HDA_REG_PP_PPCTL, mask, mask);
++
++	status_t status = stream_wait_stopped(dev, stream);
++	if (status != B_OK)
++		return status;
++	stream->running = false;
++
++	status = stream_reset(dev, stream);
++	if (status != B_OK)
++		return status;
++
++	dev->Write32(sd + SOF_HDA_SD_BDLPL, 0);
++	dev->Write32(sd + SOF_HDA_SD_BDLPU, 0);
++
++	status = stream_wait_stopped(dev, stream);
++	if (status != B_OK)
++		return status;
++
++	// BDL
++	uint32 entries[SOF_MAX_PLAY_BUFFERS + 1] = {};
++	uint32 count = 0;
++	if (periodBytes == 0) {
++		uint32 first = ((bufsize / 2) + 127) & ~127u;
++		entries[count++] = first;
++		entries[count++] = bufsize - first;
++	} else {
++		for (uint32 offset = 0; offset < bufsize && count
++				< B_COUNT_OF(entries); offset += periodBytes) {
++			entries[count++] = min_c(periodBytes, bufsize - offset);
++		}
++	}
++	if (count < 2 || bufsize == 0) {
++		ERROR("stream %" B_PRIu32 ": need at least two BDL entries\n",
++			stream->index);
++		return B_BAD_VALUE;
++	}
++	phys_addr_t addr = buffer;
++	for (uint32 i = 0; i < count; i++) {
++		stream->bdl[i].addr_l = (uint32)addr;
++		stream->bdl[i].addr_h = (uint32)((uint64)addr >> 32);
++		stream->bdl[i].size = entries[i];
++		stream->bdl[i].ioc = ioc ? 1 : 0;
++		addr += entries[i];
++	}
++	stream->frags = count;
++	stream->bufsize = bufsize;
++	stream->format = format;
++
++	dev->Update32(sd, SOF_HDA_CL_SD_CTL_STREAM_TAG_MASK
++		| SOF_HDA_SD_CTL_STS_BYTE,
++		stream->tag << SOF_HDA_CL_SD_CTL_STREAM_TAG_SHIFT);
++	dev->Write32(sd + SOF_HDA_SD_CBL, bufsize);
++	dev->Write16(sd + SOF_HDA_SD_FORMAT, format);
++	dev->Write16(sd + SOF_HDA_SD_LVI, count - 1);
++	dev->Write32(sd + SOF_HDA_SD_BDLPL, (uint32)stream->bdl_phys);
++	dev->Write32(sd + SOF_HDA_SD_BDLPU,
++		(uint32)((uint64)stream->bdl_phys >> 32));
++
++	dev->Update32(sd, SOF_HDA_CL_DMA_SD_INT_MASK | SOF_HDA_SD_CTL_STS_BYTE,
++		SOF_HDA_CL_DMA_SD_INT_MASK);
++
++	TRACE("stream %" B_PRIu32 " tag %" B_PRIu32 ": %" B_PRIu32 " bytes in %"
++		B_PRIu32 " BDL entries (first %" B_PRIu32 "), fmt 0x%04x, FIFOS %u, "
++		"CTL 0x%08" B_PRIx32 "\n", stream->index, stream->tag, bufsize, count,
++		entries[0], format, dev->Read16(sd + SOF_HDA_SD_FIFOSIZE),
++		dev->Read32(sd));
++	return B_OK;
++}
++
++
++//!	hda_dsp_stream_spib_config()
++void
++sof_stream_spib_config(sof_device* dev, sof_hda_stream* stream, bool enable,
++	uint32 size)
++{
++	if (dev->spib_cap == 0)
++		return;
++	uint32 spib = dev->spib_cap + SOF_HDA_SPIB_BASE
++		+ SOF_HDA_SPIB_INTERVAL * stream->index + SOF_HDA_SPIB_SPIB;
++	uint32 mask = 1u << stream->index;
++	if (!enable)
++		dev->Write32(spib, 0);
++	dev->Update32(dev->spib_cap + SOF_HDA_SPIB_SPBFCCTL, mask,
++		enable ? mask : 0);
++	if (enable)
++		dev->Write32(spib, size);
++}
++
++
++//!	hda_dsp_stream_trigger() START/STOP
++status_t
++sof_stream_trigger(sof_device* dev, sof_hda_stream* stream, bool start)
++{
++	uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++	uint32 bit = 1u << stream->index;
++
++	if (start) {
++		if (stream->running)
++			return B_OK;
++		dev->Update32(SOF_HDA_INTCTL, bit, bit);
++		dev->Update32(sd, SOF_HDA_SD_CTL_DMA_START | SOF_HDA_CL_DMA_SD_INT_MASK
++			| SOF_HDA_SD_CTL_STS_BYTE,
++			SOF_HDA_SD_CTL_DMA_START | SOF_HDA_CL_DMA_SD_INT_MASK);
++		uint32 ctl;
++		if (!hda_poll(dev, sd, SOF_HDA_SD_CTL_DMA_START,
++				SOF_HDA_SD_CTL_DMA_START, 10000, &ctl)) {
++			ERROR("stream %" B_PRIu32 " does not start, CTL 0x%08" B_PRIx32
++				"\n", stream->index, ctl);
++			return B_TIMED_OUT;
++		}
++		stream->running = true;
++		return B_OK;
++	}
++
++	dev->Update32(sd, SOF_HDA_SD_CTL_DMA_START | SOF_HDA_CL_DMA_SD_INT_MASK
++		| SOF_HDA_SD_CTL_STS_BYTE, 0);
++	uint32 ctl;
++	if (!hda_poll(dev, sd, SOF_HDA_SD_CTL_DMA_START, 0, 10000, &ctl)) {
++		ERROR("stream %" B_PRIu32 " does not stop, CTL 0x%08" B_PRIx32 "\n",
++			stream->index, ctl);
++		return B_TIMED_OUT;
++	}
++	dev->Write8(sd + SOF_HDA_SD_STS, SOF_HDA_CL_DMA_SD_INT_MASK);
++	stream->running = false;
++	dev->Update32(SOF_HDA_INTCTL, bit, 0);
++	return B_OK;
++}
++
++
++//!	hda_data_stream_cleanup() for a playback stream
++void
++sof_stream_cleanup(sof_device* dev, sof_hda_stream* stream)
++{
++	uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++	sof_stream_spib_config(dev, stream, false, 0);
++	stream->running = false;
++	dev->Write32(sd + SOF_HDA_SD_BDLPL, 0);
++	dev->Write32(sd + SOF_HDA_SD_BDLPU, 0);
++	dev->Write32(sd, 0);
++	sof_stream_put(dev, stream);
++}
++
++
++//	#pragma mark - DSP cores (hda-dsp.c)
++
++
++static status_t
++core_reset_enter(sof_device* dev, uint32 mask)
++{
++	uint32 reset = HDA_DSP_ADSPCS_CRST_MASK(mask);
++	dev->DspUpdate(HDA_DSP_REG_ADSPCS, reset, reset);
++	uint32 adspcs;
++	if (!dsp_poll(dev, HDA_DSP_REG_ADSPCS, reset, reset,
++			HDA_DSP_RESET_TIMEOUT_US, &adspcs)) {
++		ERROR("core reset enter failed: mask 0x%" B_PRIx32 " ADSPCS 0x%08"
++			B_PRIx32 "\n", mask, adspcs);
++		return B_TIMED_OUT;
++	}
++	return B_OK;
++}
++
++
++static status_t
++core_reset_leave(sof_device* dev, uint32 mask)
++{
++	uint32 crst = HDA_DSP_ADSPCS_CRST_MASK(mask);
++	dev->DspUpdate(HDA_DSP_REG_ADSPCS, crst, 0);
++	uint32 adspcs;
++	if (!dsp_poll(dev, HDA_DSP_REG_ADSPCS, crst, 0, HDA_DSP_RESET_TIMEOUT_US,
++			&adspcs)) {
++		ERROR("core reset leave failed: mask 0x%" B_PRIx32 " ADSPCS 0x%08"
++			B_PRIx32 "\n", mask, adspcs);
++		return B_TIMED_OUT;
++	}
++	return B_OK;
++}
++
++
++static status_t
++core_stall_reset(sof_device* dev, uint32 mask)
++{
++	dev->DspUpdate(HDA_DSP_REG_ADSPCS, HDA_DSP_ADSPCS_CSTALL_MASK(mask),
++		HDA_DSP_ADSPCS_CSTALL_MASK(mask));
++	return core_reset_enter(dev, mask);
++}
++
++
++static bool
++core_is_enabled(sof_device* dev, uint32 mask)
++{
++	uint32 v = dev->DspRead(HDA_DSP_REG_ADSPCS);
++	return (v & HDA_DSP_ADSPCS_CPA_MASK(mask)) == HDA_DSP_ADSPCS_CPA_MASK(mask)
++		&& (v & HDA_DSP_ADSPCS_SPA_MASK(mask)) == HDA_DSP_ADSPCS_SPA_MASK(mask)
++		&& (v & HDA_DSP_ADSPCS_CRST_MASK(mask)) == 0
++		&& (v & HDA_DSP_ADSPCS_CSTALL_MASK(mask)) == 0;
++}
++
++
++//!	hda_dsp_core_run()
++static status_t
++core_run(sof_device* dev, uint32 mask)
++{
++	status_t status = core_reset_leave(dev, mask);
++	if (status != B_OK)
++		return status;
++	TRACE("unstall/run core mask 0x%" B_PRIx32 "\n", mask);
++	dev->DspUpdate(HDA_DSP_REG_ADSPCS, HDA_DSP_ADSPCS_CSTALL_MASK(mask), 0);
++	if (!core_is_enabled(dev, mask)) {
++		ERROR("DSP start core failed: mask 0x%" B_PRIx32 " ADSPCS 0x%08"
++			B_PRIx32 "\n", mask, dev->DspRead(HDA_DSP_REG_ADSPCS));
++		core_stall_reset(dev, mask);
++		return B_ERROR;
++	}
++	return B_OK;
++}
++
++
++//!	hda_dsp_core_power_up()
++static status_t
++core_power_up(sof_device* dev, uint32 mask)
++{
++	mask &= JSL_HOST_MANAGED_CORES_MASK;
++	if (mask == 0)
++		return B_OK;
++	dev->DspUpdate(HDA_DSP_REG_ADSPCS, HDA_DSP_ADSPCS_SPA_MASK(mask),
++		HDA_DSP_ADSPCS_SPA_MASK(mask));
++	uint32 cpa = HDA_DSP_ADSPCS_CPA_MASK(mask);
++	uint32 adspcs;
++	if (!dsp_poll(dev, HDA_DSP_REG_ADSPCS, cpa, cpa, HDA_DSP_RESET_TIMEOUT_US,
++			&adspcs)) {
++		ERROR("core power up failed: mask 0x%" B_PRIx32 " ADSPCS 0x%08"
++			B_PRIx32 "\n", mask, adspcs);
++		return B_TIMED_OUT;
++	}
++	dev->cores_powered = true;
++	return B_OK;
++}
++
++
++static status_t
++core_power_down(sof_device* dev, uint32 mask)
++{
++	dev->DspUpdate(HDA_DSP_REG_ADSPCS, HDA_DSP_ADSPCS_SPA_MASK(mask), 0);
++	uint32 adspcs;
++	if (!dsp_poll(dev, HDA_DSP_REG_ADSPCS, HDA_DSP_ADSPCS_CPA_MASK(mask), 0,
++			HDA_DSP_PD_TIMEOUT_US, &adspcs)) {
++		ERROR("core power down failed: mask 0x%" B_PRIx32 " ADSPCS 0x%08"
++			B_PRIx32 "\n", mask, adspcs);
++		return B_TIMED_OUT;
++	}
++	return B_OK;
++}
++
++
++//!	hda_dsp_core_reset_power_down()
++static status_t
++core_reset_power_down(sof_device* dev, uint32 mask)
++{
++	mask &= JSL_HOST_MANAGED_CORES_MASK;
++	if (mask == 0)
++		return B_OK;
++	status_t status = core_stall_reset(dev, mask);
++	if (status != B_OK)
++		return status;
++	status = core_power_down(dev, mask);
++	if (status != B_OK)
++		return status;
++	if (core_is_enabled(dev, mask)) {
++		ERROR("core disable failed: mask 0x%" B_PRIx32 "\n", mask);
++		return B_ERROR;
++	}
++	return B_OK;
++}
++
++
++static void
++ipc_int_enable(sof_device* dev, bool enable)
++{
++	uint32 ctl = CNL_DSP_REG_HIPCCTL_DONE | CNL_DSP_REG_HIPCCTL_BUSY;
++	if (enable) {
++		dev->DspUpdate(CNL_DSP_REG_HIPCCTL, ctl, ctl);
++		dev->DspUpdate(HDA_DSP_REG_ADSPIC, HDA_DSP_ADSPIC_IPC,
++			HDA_DSP_ADSPIC_IPC);
++	} else {
++		dev->DspUpdate(HDA_DSP_REG_ADSPIC, HDA_DSP_ADSPIC_IPC, 0);
++		dev->DspUpdate(CNL_DSP_REG_HIPCCTL, ctl, 0);
++	}
++}
++
++
++//!	hda_ssp_set_cbp_cfp(): all SSPs consumer until the firmware sets them up
++static void
++ssp_set_cbp_cfp(sof_device* dev)
++{
++	for (uint32 i = 0; i < ICL_SSP_COUNT; i++) {
++		uint32 reg = CNL_SSP_BASE_OFFSET + i * SSP_DEV_MEM_SIZE
++			+ SSP_SSC1_OFFSET;
++		if (reg + 4 > dev->bar4_size)
++			break;
++		dev->DspUpdate(reg, SSP_SET_CBP_CFP, SSP_SET_CBP_CFP);
++	}
++}
++
++
++//	#pragma mark - IPC (cnl.c, hda-ipc.c, ipc3.c)
++
++
++/*!	cnl_ipc_irq_thread(), run directly in the interrupt handler (or from a
++	thread with interrupts disabled and hw_lock held when polling).
++	Returns true when a waiter was woken.
++*/
++static bool
++ipc_process(sof_device* dev)
++{
++	bool wake = false;
++	uint32 hipcida = dev->DspRead(CNL_DSP_REG_HIPCIDA);
++	uint32 hipctdr = dev->DspRead(CNL_DSP_REG_HIPCTDR);
++	uint32 hipctdd = dev->DspRead(CNL_DSP_REG_HIPCTDD);
++
++	if (hipcida == 0xffffffff)
++		return false;
++
++	// reply to a host message
++	if ((hipcida & CNL_DSP_REG_HIPCIDA_DONE) != 0) {
++		// mask Done interrupt
++		dev->DspUpdate(CNL_DSP_REG_HIPCCTL, CNL_DSP_REG_HIPCCTL_DONE, 0);
++
++		if (dev->ipc_waiting && dev->host_box.size != 0) {
++			struct sof_ipc_reply reply;
++			mmio_read(dev, dev->host_box.offset, &reply, sizeof(reply));
++			dev->ipc_reply_hdr_size = reply.hdr.size;
++			uint32 size = sizeof(reply);
++			if (dev->ipc_reply_size > size && reply.hdr.size > size)
++				size = min_c(reply.hdr.size, dev->ipc_reply_size);
++			size = min_c(size, (uint32)sizeof(dev->ipc_reply));
++			mmio_read(dev, dev->host_box.offset, dev->ipc_reply, size);
++			dev->ipc_waiting = false;
++			release_sem_etc(dev->ipc_reply_sem, 1, B_DO_NOT_RESCHEDULE);
++			wake = true;
++		}
++
++		// cnl_ipc_dsp_done(): ack and unmask Done
++		dev->DspUpdateForced(CNL_DSP_REG_HIPCIDA, CNL_DSP_REG_HIPCIDA_DONE,
++			CNL_DSP_REG_HIPCIDA_DONE);
++		dev->DspUpdate(CNL_DSP_REG_HIPCCTL, CNL_DSP_REG_HIPCCTL_DONE,
++			CNL_DSP_REG_HIPCCTL_DONE);
++	}
++
++	// new message from the DSP
++	if ((hipctdr & CNL_DSP_REG_HIPCTDR_BUSY) != 0) {
++		uint32 msg = hipctdr & CNL_DSP_REG_HIPCTDR_MSG_MASK;
++		(void)hipctdd;
++		if ((hipctdr & SOF_IPC_PANIC_MAGIC_MASK) == SOF_IPC_PANIC_MAGIC) {
++			dev->fw_panic = true;
++			dev->panic_code = msg;
++			release_sem_etc(dev->fw_ready_sem, 1, B_DO_NOT_RESCHEDULE);
++			if (dev->ipc_waiting)
++				release_sem_etc(dev->ipc_reply_sem, 1, B_DO_NOT_RESCHEDULE);
++			wake = true;
++		} else if (dev->dsp_box.size != 0) {
++			struct sof_ipc_cmd_hdr hdr;
++			mmio_read(dev, dev->dsp_box.offset, &hdr, sizeof(hdr));
++			if (hdr.size >= sizeof(hdr) && hdr.size <= SOF_IPC_MSG_MAX_SIZE) {
++				uint32 cmd = hdr.cmd & SOF_GLB_TYPE_MASK;
++				dev->rx_count++;
++				if (cmd == SOF_IPC_FW_READY) {
++					if (!dev->fw_ready) {
++						mmio_read(dev, dev->dsp_box.offset, dev->rx_msg,
++							min_c(hdr.size, (uint32)sizeof(dev->rx_msg)));
++						dev->fw_ready = true;
++						release_sem_etc(dev->fw_ready_sem, 1,
++							B_DO_NOT_RESCHEDULE);
++						wake = true;
++					}
++				} else {
++					// trace/position/notification: kept for the syslog
++					mmio_read(dev, dev->dsp_box.offset, dev->rx_msg,
++						min_c(hdr.size, (uint32)sizeof(dev->rx_msg)));
++				}
++			}
++		}
++
++		// cnl_ipc_host_done(): clear BUSY, set DONE
++		dev->DspUpdateForced(CNL_DSP_REG_HIPCTDR, CNL_DSP_REG_HIPCTDR_BUSY,
++			CNL_DSP_REG_HIPCTDR_BUSY);
++		dev->DspUpdateForced(CNL_DSP_REG_HIPCTDA, CNL_DSP_REG_HIPCTDA_DONE,
++			CNL_DSP_REG_HIPCTDA_DONE);
++	}
++
++	return wake;
++}
++
++
++static void
++playback_interrupt(sof_device* dev, sof_hda_stream* stream)
++{
++	// see hda's stream_handle_interrupt(): LPIB based
++	uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++	uint32 position = dev->Read32(sd + SOF_HDA_SD_LPIB);
++	bigtime_t now = system_time();
++	uint32 bufferSize = dev->play_buffer_size;
++	uint32 numBuffers = dev->play_num_buffers;
++	if (bufferSize == 0 || numBuffers == 0)
++		return;
++
++	uint32 bufferIndex = ((position + bufferSize / 2) / bufferSize)
++		% numBuffers;
++
++	uint32 frameSize = dev->play_channels * dev->play_sample_size;
++	uint32 linkFrame = (position / bufferSize) * dev->play_buffer_frames
++		+ min_c((position % bufferSize) / frameSize, dev->play_buffer_frames);
++	int32 processed = (int32)linkFrame - (int32)dev->last_link_frame_position;
++	if (processed < 0)
++		processed += numBuffers * dev->play_buffer_frames;
++	dev->last_link_frame_position = linkFrame;
++
++	acquire_spinlock(&dev->play_lock);
++	dev->real_time = now;
++	dev->frames_count += processed;
++	dev->buffer_cycle = bufferIndex;
++	release_spinlock(&dev->play_lock);
++
++	release_sem_etc(dev->buffer_ready_sem, 1, B_DO_NOT_RESCHEDULE);
++}
++
++
++int32
++sof_interrupt_handler(void* data)
++{
++	sof_device* dev = (sof_device*)data;
++	if (dev->bar0 == NULL)
++		return B_UNHANDLED_INTERRUPT;
++
++	uint32 status = dev->Read32(SOF_HDA_INTSTS);
++	if (status == 0 || status == 0xffffffff
++		|| (status & SOF_HDA_INTSTS_GIS) == 0)
++		return B_UNHANDLED_INTERRUPT;
++
++	int32 result = B_HANDLED_INTERRUPT;
++	acquire_spinlock(&dev->hw_lock);
++
++	// streams (hda_dsp_stream_check())
++	for (uint32 i = 0; i < dev->num_streams; i++) {
++		if ((status & (1u << i)) == 0)
++			continue;
++		uint32 sd = SOF_STREAM_SD_OFFSET(i);
++		uint8 sdStatus = dev->Read8(sd + SOF_HDA_SD_STS);
++		dev->Write8(sd + SOF_HDA_SD_STS, sdStatus);
++		sof_hda_stream* stream = &dev->streams[i];
++		if (stream == dev->play_stream && stream->running
++			&& (sdStatus & SOF_HDA_CL_DMA_SD_INT_COMPLETE) != 0) {
++			playback_interrupt(dev, stream);
++			result = B_INVOKE_SCHEDULER;
++		}
++	}
++
++	// IPC (hda_dsp_check_ipc_irq())
++	if (dev->bar4 != NULL) {
++		uint32 adspis = dev->DspRead(HDA_DSP_REG_ADSPIS);
++		if (adspis != 0xffffffff && (adspis & HDA_DSP_ADSPIS_IPC) != 0) {
++			if (ipc_process(dev))
++				result = B_INVOKE_SCHEDULER;
++		}
++	}
++
++	release_spinlock(&dev->hw_lock);
++	return result;
++}
++
++
++//!	Calls ipc_process() from a thread, for when no interrupt arrives.
++static bool
++ipc_poll(sof_device* dev)
++{
++	cpu_status state = disable_interrupts();
++	acquire_spinlock(&dev->hw_lock);
++	bool woken = ipc_process(dev);
++	release_spinlock(&dev->hw_lock);
++	restore_interrupts(state);
++	return woken;
++}
++
++
++static const char*
++ipc_cmd_name(uint32 cmd)
++{
++	switch (cmd & (SOF_GLB_TYPE_MASK | SOF_CMD_TYPE_MASK)) {
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_NEW: return "COMP_NEW";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_FREE: return "COMP_FREE";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_CONNECT:
++			return "COMP_CONNECT";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_NEW: return "PIPE_NEW";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_FREE: return "PIPE_FREE";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_COMPLETE:
++			return "PIPE_COMPLETE";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_NEW: return "BUFFER_NEW";
++		case SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_FREE:
++			return "BUFFER_FREE";
++		case SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG: return "DAI_CONFIG";
++		case SOF_IPC_GLB_COMP_MSG | SOF_IPC_COMP_SET_VALUE:
++			return "COMP_SET_VALUE";
++		case SOF_IPC_GLB_COMP_MSG | SOF_IPC_COMP_GET_VALUE:
++			return "COMP_GET_VALUE";
++		case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_PARAMS:
++			return "STREAM_PCM_PARAMS";
++		case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_FREE:
++			return "STREAM_PCM_FREE";
++		case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_TRIG_START:
++			return "STREAM_TRIG_START";
++		case SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_TRIG_STOP:
++			return "STREAM_TRIG_STOP";
++	}
++	return "?";
++}
++
++
++/*!	sof_ipc3_tx_msg() + cnl_ipc_send_msg() + ipc3_wait_tx_done(): sends
++	\a msg through the host mailbox and waits for the reply. \a reply may be
++	NULL; otherwise up to \a replySize bytes of the reply are copied there.
++*/
++status_t
++sof_ipc_tx(sof_device* dev, const void* msg, size_t size, void* reply,
++	size_t replySize, const char* what)
++{
++	const struct sof_ipc_cmd_hdr* hdr = (const struct sof_ipc_cmd_hdr*)msg;
++	if (!dev->fw_ready || dev->host_box.size == 0)
++		return B_NO_INIT;
++	if (dev->fw_panic) {
++		ERROR("ipc %s: DSP has panicked (0x%08" B_PRIx32 "), not sending\n",
++			what, dev->panic_code);
++		return B_ERROR;
++	}
++	if (size > dev->host_box.size || size > SOF_IPC_MSG_MAX_SIZE) {
++		ERROR("ipc %s: message of %lu bytes too large\n", what, size);
++		return B_BAD_VALUE;
++	}
++
++	MutexLocker locker(dev->ipc_lock);
++
++	// drain a stale wake-up
++	while (acquire_sem_etc(dev->ipc_reply_sem, 1, B_RELATIVE_TIMEOUT, 0)
++			== B_OK) {
++	}
++
++	// the previous message must have been taken by the DSP
++	bigtime_t end = system_time() + SOF_IPC_TIMEOUT_US;
++	while ((dev->DspRead(CNL_DSP_REG_HIPCIDR) & CNL_DSP_REG_HIPCIDR_BUSY)
++			!= 0) {
++		if (system_time() > end) {
++			ERROR("ipc %s: HIPCIDR still busy\n", what);
++			sof_dump(dev, "IPC busy");
++			return B_BUSY;
++		}
++		snooze(100);
++	}
++
++	cpu_status state = disable_interrupts();
++	acquire_spinlock(&dev->hw_lock);
++	mmio_write(dev, dev->host_box.offset, msg, size);
++	dev->ipc_reply_size = max_c(replySize, sizeof(struct sof_ipc_reply));
++	dev->ipc_reply_hdr_size = 0;
++	dev->ipc_waiting = true;
++	dev->DspWrite(CNL_DSP_REG_HIPCIDR, CNL_DSP_REG_HIPCIDR_BUSY);
++	release_spinlock(&dev->hw_lock);
++	restore_interrupts(state);
++
++	status_t status = acquire_sem_etc(dev->ipc_reply_sem, 1,
++		B_RELATIVE_TIMEOUT, SOF_IPC_TIMEOUT_US);
++	if (status != B_OK) {
++		// maybe the interrupt never came: look at the registers directly
++		ipc_poll(dev);
++		if (!dev->ipc_waiting) {
++			acquire_sem_etc(dev->ipc_reply_sem, 1, B_RELATIVE_TIMEOUT, 0);
++			ERROR("ipc %s: reply found by polling, the IPC interrupt was not "
++				"delivered\n", what);
++			status = B_OK;
++		} else {
++			dev->ipc_waiting = false;
++			ERROR("ipc %s (cmd 0x%08" B_PRIx32 " %s, %lu bytes): no reply "
++				"within %d ms\n", what, hdr->cmd, ipc_cmd_name(hdr->cmd), size,
++				SOF_IPC_TIMEOUT_US / 1000);
++			sof_dump(dev, "IPC timeout");
++			return B_TIMED_OUT;
++		}
++	}
++
++	if (dev->fw_panic) {
++		ERROR("ipc %s: DSP panic 0x%08" B_PRIx32 " while waiting\n", what,
++			dev->panic_code);
++		sof_dump(dev, "DSP panic");
++		return B_ERROR;
++	}
++
++	struct sof_ipc_reply* r = (struct sof_ipc_reply*)dev->ipc_reply;
++	if (r->error < 0) {
++		ERROR("ipc %s (cmd 0x%08" B_PRIx32 " %s): DSP returned error %"
++			B_PRId32 " (reply cmd 0x%08" B_PRIx32 " size %" B_PRIu32 ")\n",
++			what, hdr->cmd, ipc_cmd_name(hdr->cmd), r->error, r->hdr.cmd,
++			r->hdr.size);
++		return B_ERROR;
++	}
++	if (r->hdr.size == 0) {
++		ERROR("ipc %s: empty reply\n", what);
++		return B_ERROR;
++	}
++
++	TRACE("ipc %-26s cmd 0x%08" B_PRIx32 " %-17s %3lu bytes -> ok (reply %"
++		B_PRIu32 " bytes)\n", what, hdr->cmd, ipc_cmd_name(hdr->cmd), size,
++		r->hdr.size);
++
++	if (reply != NULL)
++		memcpy(reply, dev->ipc_reply, min_c(replySize, sizeof(dev->ipc_reply)));
++	return B_OK;
++}
++
++
++//	#pragma mark - firmware image (loader.c, ipc3-loader.c)
++
++
++static status_t
++fw_load(sof_device* dev, const char* path)
++{
++	free(dev->fw_data);
++	dev->fw_data = NULL;
++	dev->fw_size = 0;
++	dev->fw_payload_offset = 0;
++	dev->have_windows = false;
++
++	int fd = open(path, O_RDONLY);
++	if (fd < 0) {
++		ERROR("cannot open firmware %s: %s\n", path, strerror(fd));
++		return B_ENTRY_NOT_FOUND;
++	}
++	off_t fileSize = lseek(fd, 0, SEEK_END);
++	lseek(fd, 0, SEEK_SET);
++	if (fileSize <= 0 || fileSize > SOF_MAX_FW_SIZE) {
++		ERROR("firmware %s: bad size %" B_PRIdOFF "\n", path, fileSize);
++		close(fd);
++		return B_BAD_DATA;
++	}
++	dev->fw_data = (uint8*)malloc(fileSize);
++	if (dev->fw_data == NULL) {
++		close(fd);
++		return B_NO_MEMORY;
++	}
++	ssize_t bytes = read(fd, dev->fw_data, fileSize);
++	close(fd);
++	if (bytes != fileSize) {
++		ERROR("firmware %s: short read (%ld of %ld)\n", path, bytes,
++			(long)fileSize);
++		free(dev->fw_data);
++		dev->fw_data = NULL;
++		return B_IO_ERROR;
++	}
++	dev->fw_size = fileSize;
++
++	// sof_ipc3_fw_parse_ext_man(): an "XMan" extended manifest is skipped,
++	// the rest (the CSE/ROM image) is what the code loader DMA sends.
++	const sof_ext_man_header* head = (const sof_ext_man_header*)dev->fw_data;
++	if (dev->fw_size >= sizeof(*head)
++		&& head->magic == SOF_EXT_MAN_MAGIC_NUMBER) {
++		if (head->full_size >= dev->fw_size
++			|| head->header_size > head->full_size) {
++			ERROR("firmware %s: invalid extended manifest\n", path);
++			return B_BAD_DATA;
++		}
++		dev->fw_payload_offset = head->full_size;
++		TRACE("firmware %s: %lu bytes, extended manifest v0x%08" B_PRIx32
++			" %" B_PRIu32 " bytes\n", path, dev->fw_size,
++			head->header_version, head->full_size);
++
++		uint32 offset = head->header_size;
++		while (offset + sizeof(sof_ext_man_elem_header) <= head->full_size) {
++			const sof_ext_man_elem_header* elem
++				= (const sof_ext_man_elem_header*)(dev->fw_data + offset);
++			if (elem->size < sizeof(*elem)
++				|| offset + elem->size > head->full_size)
++				break;
++			if (elem->type == SOF_EXT_MAN_ELEM_FW_VERSION
++				&& elem->size >= sizeof(*elem)
++					+ sizeof(struct sof_ipc_fw_version)) {
++				const sof_ipc_fw_version* v = (const sof_ipc_fw_version*)
++					(dev->fw_data + offset + sizeof(*elem));
++				TRACE("  manifest: FW version %u.%u.%u build %u, ABI %"
++					B_PRIu32 ".%" B_PRIu32 ".%" B_PRIu32 "\n", v->major,
++					v->minor, v->micro, v->build, SOF_ABI_MAJOR(v->abi_version),
++					SOF_ABI_MINOR(v->abi_version),
++					SOF_ABI_PATCH(v->abi_version));
++			} else if (elem->type == SOF_EXT_MAN_ELEM_WINDOW
++				&& elem->size >= sizeof(*elem)
++					+ sizeof(struct sof_ipc_ext_data_hdr) + 4) {
++				size_t copy = min_c(elem->size - sizeof(*elem),
++					sizeof(dev->fw_windows));
++				memset(&dev->fw_windows, 0, sizeof(dev->fw_windows));
++				memcpy(&dev->fw_windows, dev->fw_data + offset + sizeof(*elem),
++					copy);
++				if (dev->fw_windows.num_windows > 0
++					&& dev->fw_windows.num_windows <= SOF_IPC_MAX_ELEMS) {
++					dev->have_windows = true;
++					TRACE("  manifest: %" B_PRIu32 " memory windows\n",
++						dev->fw_windows.num_windows);
++				}
++			}
++			offset += elem->size;
++		}
++	} else {
++		TRACE("firmware %s: %lu bytes, no extended manifest\n", path,
++			dev->fw_size);
++	}
++
++	if (dev->fw_size <= dev->fw_payload_offset) {
++		ERROR("firmware size must be greater than the payload offset\n");
++		return B_BAD_DATA;
++	}
++	const uint8* p = dev->fw_data + dev->fw_payload_offset;
++	TRACE("  payload: %lu bytes at offset 0x%" B_PRIx32 ", starts with "
++		"'%c%c%c%c'\n", dev->fw_size - dev->fw_payload_offset,
++		dev->fw_payload_offset, p[0], p[1], p[2], p[3]);
++	return B_OK;
++}
++
++
++//!	fw_load() of the first of \a paths that exists.
++static status_t
++fw_load_first(sof_device* dev, const char* const* paths)
++{
++	for (; *paths != NULL; paths++) {
++		struct stat st;
++		if (stat(*paths, &st) == 0)
++			return fw_load(dev, *paths);
++	}
++	TRACE("no firmware file at %s\n", paths[-1]);
++	return B_ENTRY_NOT_FOUND;
++}
++
++
++//	#pragma mark - boot (hda-loader.c)
++
++
++/*!	cl_dsp_init(): power up the host managed cores, send ROM_CONTROL, run
++	core 0, wait for the ROM to acknowledge, power core 1 down again, enable
++	the IPC interrupts and wait for ROM INIT_DONE.
++*/
++static status_t
++cl_dsp_init(sof_device* dev, uint32 streamTag)
++{
++	status_t status;
++	uint32 value;
++	bool last = dev->boot_iteration == HDA_FW_BOOT_ATTEMPTS;
++
++	TRACE("boot %" B_PRIu32 "/%d step 1: power up cores 0x%x (ADSPCS 0x%08"
++		B_PRIx32 ")\n", dev->boot_iteration, HDA_FW_BOOT_ATTEMPTS,
++		JSL_HOST_MANAGED_CORES_MASK, dev->DspRead(HDA_DSP_REG_ADSPCS));
++	status = core_power_up(dev, JSL_HOST_MANAGED_CORES_MASK);
++	if (status != B_OK) {
++		ERROR("dsp core 0/1 power up failed\n");
++		goto err;
++	}
++
++	ssp_set_cbp_cfp(dev);
++
++	// step 2: ROM_CONTROL with purge and the code loader stream tag
++	value = CNL_DSP_REG_HIPCIDR_BUSY | HDA_DSP_ROM_IPC_CONTROL
++		| HDA_DSP_ROM_IPC_PURGE_FW | ((streamTag - 1) << 9);
++	TRACE("boot step 2: ROM_CONTROL HIPCIDR = 0x%08" B_PRIx32 " (stream tag %"
++		B_PRIu32 ")\n", value, streamTag);
++	dev->DspWrite(CNL_DSP_REG_HIPCIDR, value);
++
++	// step 3: core 0 out of reset, unstall
++	TRACE("boot step 3: run core 0x%x\n", JSL_INIT_CORE_MASK);
++	status = core_run(dev, JSL_INIT_CORE_MASK);
++	if (status != B_OK) {
++		ERROR("dsp core start failed\n");
++		status = B_IO_ERROR;
++		goto err;
++	}
++
++	// step 4: wait for the ROM's DONE
++	if (!dsp_poll(dev, CNL_DSP_REG_HIPCIDA, CNL_DSP_REG_HIPCIDA_DONE,
++			CNL_DSP_REG_HIPCIDA_DONE, HDA_DSP_INIT_TIMEOUT_US, &value)) {
++		ERROR("timeout waiting for HIPCIDA DONE (0x%08" B_PRIx32 ")\n", value);
++		status = B_TIMED_OUT;
++		goto err;
++	}
++	TRACE("boot step 4: ROM acked, HIPCIDA 0x%08" B_PRIx32 ", ROM status 0x%08"
++		B_PRIx32 "\n", value, dev->DspRead(HDA_DSP_SRAM_REG_ROM_STATUS));
++	dev->DspUpdateForced(CNL_DSP_REG_HIPCIDA, CNL_DSP_REG_HIPCIDA_DONE,
++		CNL_DSP_REG_HIPCIDA_DONE);
++
++	// step 5: core 1 is not needed for now
++	status = core_reset_power_down(dev,
++		JSL_HOST_MANAGED_CORES_MASK & ~JSL_INIT_CORE_MASK);
++	if (status != B_OK) {
++		ERROR("dsp core 1 power down failed\n");
++		goto err;
++	}
++	TRACE("boot step 5: core 1 off, ADSPCS 0x%08" B_PRIx32 "\n",
++		dev->DspRead(HDA_DSP_REG_ADSPCS));
++
++	// step 6: IPC interrupts
++	ipc_int_enable(dev, true);
++
++	// step 7: ROM init done
++	if (dsp_poll(dev, HDA_DSP_SRAM_REG_ROM_STATUS, FSR_STATE_MASK,
++			FSR_STATE_INIT_DONE, JSL_ROM_INIT_TIMEOUT_MS * 1000, &value)) {
++		TRACE("boot step 7: ROM INIT_DONE (status 0x%08" B_PRIx32 ")\n",
++			value);
++		return B_OK;
++	}
++	ERROR("timeout waiting for ROM INIT_DONE, ROM status 0x%08" B_PRIx32
++		" (%s)\n", value, rom_state_text(FSR_TO_STATE_CODE(value)));
++	status = B_TIMED_OUT;
++
++err:
++	dev->cl_rom_error = dev->DspRead(HDA_DSP_SRAM_REG_ROM_ERROR);
++	sof_dump(dev, last ? "last boot iteration failed" : "boot iteration failed");
++	ipc_int_enable(dev, false);
++	core_reset_power_down(dev, JSL_HOST_MANAGED_CORES_MASK);
++	return status;
++}
++
++
++/*!	hda_dsp_cl_boot_firmware() with hda_cl_prepare()/hda_cl_copy_fw()/
++	hda_cl_cleanup().
++*/
++static status_t
++cl_boot_firmware(sof_device* dev)
++{
++	uint32 size = dev->fw_size - dev->fw_payload_offset;
++	dev->cl_rom_error = 0;
++
++	sof_hda_stream* stream = sof_stream_get(dev, true, 0);
++	if (stream == NULL)
++		return B_BUSY;
++
++	void* virt;
++	phys_addr_t phys;
++	area_id area = sof_alloc_dma(dev, "sof code loader", size, &virt,
++		&phys, false);
++	if (area < 0) {
++		sof_stream_put(dev, stream);
++		return area;
++	}
++	memcpy(virt, dev->fw_data + dev->fw_payload_offset, size);
++	TRACE("code loader: stream index %" B_PRIu32 " tag %" B_PRIu32 ", %"
++		B_PRIu32 " bytes at phys 0x%" B_PRIxPHYSADDR "\n", stream->index,
++		stream->tag, size, phys);
++
++	status_t status = sof_stream_hw_params(dev, stream, phys, size, 0,
++		HDA_CL_STREAM_FORMAT, true);
++	if (status == B_OK)
++		sof_stream_spib_config(dev, stream, true, size);
++
++	if (status == B_OK) {
++		int i;
++		for (i = 0; i < HDA_FW_BOOT_ATTEMPTS; i++) {
++			dev->boot_iteration = i + 1;
++			TRACE("attempting iteration %d of core enable/ROM load\n", i);
++			status = cl_dsp_init(dev, stream->tag);
++			if (status == B_OK)
++				break;
++		}
++		if (i == HDA_FW_BOOT_ATTEMPTS)
++			ERROR("dsp init failed after %d attempts\n", i);
++	}
++
++	if (status == B_OK) {
++		dev->boot_iteration = HDA_FW_BOOT_ATTEMPTS;
++		// hda_cl_copy_fw(): code loader trigger (no wait for RUN)
++		uint32 sd = SOF_STREAM_SD_OFFSET(stream->index);
++		uint32 bit = 1u << stream->index;
++		TRACE("code loader DMA starting\n");
++		dev->Update32(SOF_HDA_INTCTL, bit, bit);
++		dev->Update32(sd, SOF_HDA_SD_CTL_DMA_START | SOF_HDA_CL_DMA_SD_INT_MASK
++			| SOF_HDA_SD_CTL_STS_BYTE,
++			SOF_HDA_SD_CTL_DMA_START | SOF_HDA_CL_DMA_SD_INT_MASK);
++		stream->running = true;
++
++		uint32 value;
++		if (dsp_poll(dev, HDA_DSP_SRAM_REG_ROM_STATUS, FSR_STATE_MASK,
++				FSR_STATE_FW_ENTERED, HDA_DSP_BASEFW_TIMEOUT_US, &value)) {
++			TRACE("code loader: FW_ENTERED (ROM status 0x%08" B_PRIx32 ", "
++				"LPIB 0x%" B_PRIx32 ")\n", value,
++				dev->Read32(sd + SOF_HDA_SD_LPIB));
++		} else {
++			dev->cl_rom_error = dev->DspRead(HDA_DSP_SRAM_REG_ROM_ERROR);
++			ERROR("timeout waiting for FW_ENTERED, ROM status 0x%08" B_PRIx32
++				" (%s), error %" B_PRIu32 " (%s), LPIB 0x%" B_PRIx32 "\n",
++				value, rom_state_text(FSR_TO_STATE_CODE(value)),
++				dev->cl_rom_error, rom_error_text(dev->cl_rom_error),
++				dev->Read32(sd + SOF_HDA_SD_LPIB));
++			sof_dump(dev, "firmware download failed");
++			status = B_TIMED_OUT;
++		}
++
++		status_t stop = sof_stream_trigger(dev, stream, false);
++		if (status == B_OK && stop != B_OK)
++			status = stop;
++		TRACE("code loader DMA stopped\n");
++	}
++
++	// hda_cl_cleanup()
++	sof_stream_cleanup(dev, stream);
++	delete_area(area);
++
++	if (status != B_OK)
++		ctrl_ppcap_enable(dev, false);
++	return status;
++}
++
++
++static void
++set_window_boxes(sof_device* dev, const struct sof_ipc_window* w)
++{
++	sof_mailbox inbox = {0, 0}, outbox = {0, 0}, stream = {0, 0},
++		debug = {0, 0};
++	for (uint32 i = 0; i < w->num_windows && i < SOF_IPC_MAX_ELEMS; i++) {
++		const sof_ipc_window_elem& e = w->window[i];
++		uint32 offset = SRAM_WINDOW_OFFSET(e.id) + e.offset;
++		TRACE("  window %" B_PRIu32 ": type %" B_PRIu32 " id %" B_PRIu32
++			" offset 0x%" B_PRIx32 " size 0x%" B_PRIx32 " -> BAR4+0x%"
++			B_PRIx32 "\n", i, e.type, e.id, e.offset, e.size, offset);
++		switch (e.type) {
++			case SOF_IPC_REGION_UPBOX:
++				inbox.offset = offset;
++				inbox.size = e.size;
++				break;
++			case SOF_IPC_REGION_DOWNBOX:
++				outbox.offset = offset;
++				outbox.size = e.size;
++				break;
++			case SOF_IPC_REGION_STREAM:
++				stream.offset = offset;
++				stream.size = e.size;
++				break;
++			case SOF_IPC_REGION_DEBUG:
++				debug.offset = offset;
++				debug.size = e.size;
++				break;
++			default:
++				break;
++		}
++	}
++	if (inbox.size == 0 || outbox.size == 0) {
++		ERROR("illegal mailbox window info\n");
++		return;
++	}
++	if (inbox.offset + inbox.size > dev->bar4_size
++		|| outbox.offset + outbox.size > dev->bar4_size) {
++		ERROR("mailbox windows beyond BAR4 (size 0x%lx)\n", dev->bar4_size);
++		return;
++	}
++	dev->dsp_box = inbox;
++	dev->host_box = outbox;
++	dev->stream_box = stream;
++	dev->debug_box = debug;
++	TRACE("mailbox upstream (dsp) 0x%" B_PRIx32 "/0x%" B_PRIx32 ", downstream "
++		"(host) 0x%" B_PRIx32 "/0x%" B_PRIx32 ", stream 0x%" B_PRIx32 "/0x%"
++		B_PRIx32 ", debug 0x%" B_PRIx32 "/0x%" B_PRIx32 "\n", inbox.offset,
++		inbox.size, outbox.offset, outbox.size, stream.offset, stream.size,
++		debug.offset, debug.size);
++}
++
++
++//!	ipc3_fw_ready() + ipc3_fw_parse_ext_data() + ipc3_get_windows()
++static status_t
++process_fw_ready(sof_device* dev)
++{
++	uint32 offset = HDA_DSP_MBOX_UPLINK_OFFSET;
++	struct sof_ipc_fw_ready ready;
++	mmio_read(dev, offset, &ready, sizeof(ready));
++	const sof_ipc_fw_version& v = ready.version;
++
++	char tag[7], date[13], time[11];
++	memcpy(tag, v.tag, 6); tag[6] = 0;
++	memcpy(date, v.date, 12); date[12] = 0;
++	memcpy(time, v.time, 10); time[10] = 0;
++	TRACE("FW_READY: firmware %u.%u.%u-%s build %u (%s %s), ABI %" B_PRIu32
++		".%" B_PRIu32 ".%" B_PRIu32 ", flags 0x%" B_PRIx64 ", src hash 0x%08"
++		B_PRIx32 "\n", v.major, v.minor, v.micro, tag, v.build, date, time,
++		SOF_ABI_MAJOR(v.abi_version), SOF_ABI_MINOR(v.abi_version),
++		SOF_ABI_PATCH(v.abi_version), ready.flags, v.src_hash);
++	TRACE("FW_READY: dspbox 0x%" B_PRIx32 "/0x%" B_PRIx32 " hostbox 0x%"
++		B_PRIx32 "/0x%" B_PRIx32 " (informational)\n", ready.dspbox_offset,
++		ready.dspbox_size, ready.hostbox_offset, ready.hostbox_size);
++
++	if (SOF_ABI_MAJOR(v.abi_version) != SOF_ABI_HOST_MAJOR) {
++		ERROR("incompatible FW ABI major %" B_PRIu32 " (want %d)\n",
++			SOF_ABI_MAJOR(v.abi_version), SOF_ABI_HOST_MAJOR);
++		return B_BAD_VALUE;
++	}
++	dev->fw_version = v;
++	dev->fw_abi = v.abi_version;
++
++	// extended data after the fw_ready structure
++	offset += sizeof(ready);
++	for (int n = 0; n < 16; n++) {
++		struct sof_ipc_ext_data_hdr ext;
++		mmio_read(dev, offset, &ext, sizeof(ext));
++		if (ext.hdr.cmd != SOF_IPC_FW_READY)
++			break;
++		if (ext.hdr.size < sizeof(ext) || ext.hdr.size > 4096) {
++			ERROR("bad ext data size %" B_PRIu32 "\n", ext.hdr.size);
++			break;
++		}
++		TRACE("FW_READY: ext data type %" B_PRIu32 " size 0x%" B_PRIx32 "\n",
++			ext.type, ext.hdr.size);
++		if (ext.type == SOF_IPC_EXT_WINDOW) {
++			struct sof_ipc_window w;
++			memset(&w, 0, sizeof(w));
++			mmio_read(dev, offset, &w, min_c(ext.hdr.size,
++				(uint32)sizeof(w)));
++			if (w.num_windows > 0 && w.num_windows <= SOF_IPC_MAX_ELEMS) {
++				if (dev->have_windows && memcmp(&w, &dev->fw_windows,
++						min_c(ext.hdr.size, (uint32)sizeof(w))) != 0) {
++					TRACE("note: window descriptor differs between extended "
++						"manifest and mailbox; using the mailbox one\n");
++				}
++				dev->fw_windows = w;
++				dev->have_windows = true;
++			}
++		}
++		offset += ext.hdr.size;
++	}
++
++	if (!dev->have_windows) {
++		ERROR("no memory window info from firmware\n");
++		return B_ERROR;
++	}
++	set_window_boxes(dev, &dev->fw_windows);
++	if (dev->host_box.size == 0)
++		return B_ERROR;
++	return B_OK;
++}
++
++
++/*!	snd_sof_run_firmware(): pre_fw_run, run (code loader boot), wait for
++	FW_READY, post_fw_run.
++*/
++static status_t
++dsp_boot(sof_device* dev)
++{
++	dev->fw_ready = false;
++	dev->fw_panic = false;
++	dev->dsp_box.offset = HDA_DSP_MBOX_UPLINK_OFFSET;
++	dev->dsp_box.size = SOF_IPC_MSG_MAX_SIZE;
++	dev->host_box.offset = 0;
++	dev->host_box.size = 0;
++	while (acquire_sem_etc(dev->fw_ready_sem, 1, B_RELATIVE_TIMEOUT, 0)
++			== B_OK) {
++	}
++
++	// hda_dsp_pre_fw_run()
++	if (core_is_enabled(dev, JSL_HOST_MANAGED_CORES_MASK)) {
++		TRACE("DSP cores enabled, powering them down first\n");
++		core_reset_power_down(dev, JSL_HOST_MANAGED_CORES_MASK);
++	}
++	ctrl_clock_power_gating(dev, false);
++	ctrl_ppcap_enable(dev, true);
++	ctrl_ppcap_int_enable(dev, true);
++
++	status_t status = cl_boot_firmware(dev);
++	if (status != B_OK)
++		return status;
++
++	// wait for SOF_IPC_FW_READY
++	TRACE("waiting for FW_READY\n");
++	bigtime_t end = system_time() + SOF_BOOT_TIMEOUT_US;
++	bool polled = false;
++	while (!dev->fw_ready && !dev->fw_panic && system_time() < end) {
++		if (acquire_sem_etc(dev->fw_ready_sem, 1, B_RELATIVE_TIMEOUT, 100000)
++				== B_OK)
++			continue;
++		if (ipc_poll(dev))
++			polled = true;
++	}
++	if (dev->fw_panic) {
++		ERROR("DSP panic during boot: 0x%08" B_PRIx32 " (code 0x%03" B_PRIx32
++			")\n", dev->panic_code, dev->panic_code & SOF_IPC_PANIC_CODE_MASK);
++		sof_dump(dev, "panic during boot");
++		return B_ERROR;
++	}
++	if (!dev->fw_ready) {
++		ERROR("firmware boot failure due to timeout (no FW_READY in %d ms)\n",
++			SOF_BOOT_TIMEOUT_US / 1000);
++		sof_dump(dev, "FW_READY timeout");
++		return B_TIMED_OUT;
++	}
++	if (polled) {
++		ERROR("FW_READY was only seen by polling: the interrupt (irq %"
++			B_PRIu32 ", %s) does not arrive\n", dev->irq,
++			dev->msi ? "MSI" : "legacy");
++	}
++
++	// fw_ready is set before the windows are known: only now allow TX
++	status = process_fw_ready(dev);
++	if (status != B_OK) {
++		dev->fw_ready = false;
++		return status;
++	}
++
++	// hda_dsp_post_fw_run()
++	ctrl_clock_power_gating(dev, true);
++	TRACE("firmware boot complete\n");
++	return B_OK;
++}
++
++
++//	#pragma mark - bring-up / teardown
++
++
++static status_t
++map_bar(sof_device* dev, int index, const char* name, area_id* _area,
++	vuint8** _regs, size_t* _size)
++{
++	const pci_info& info = dev->pci;
++	phys_addr_t phys = info.u.h0.base_registers[index];
++	uint64 size = info.u.h0.base_register_sizes[index];
++	if ((info.u.h0.base_register_flags[index] & PCI_address_type)
++			== PCI_address_type_64) {
++		phys |= (uint64)info.u.h0.base_registers[index + 1] << 32;
++		size |= (uint64)info.u.h0.base_register_sizes[index + 1] << 32;
++	}
++	if (phys == 0 || size == 0) {
++		ERROR("BAR%d not assigned\n", index);
++		return ENODEV;
++	}
++	*_area = map_physical_memory(name, phys, size, B_ANY_KERNEL_ADDRESS,
++		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)_regs);
++	if (*_area < 0) {
++		ERROR("cannot map BAR%d (0x%" B_PRIxPHYSADDR ", 0x%" B_PRIx64 "): %s\n",
++			index, phys, size, strerror(*_area));
++		return *_area;
++	}
++	if (_size != NULL)
++		*_size = size;
++	TRACE("BAR%d at 0x%" B_PRIxPHYSADDR ", size 0x%" B_PRIx64 "\n", index, phys,
++		size);
++	return B_OK;
++}
++
++
++static status_t
++setup_interrupt(sof_device* dev)
++{
++	const pci_info& p = dev->pci;
++	dev->irq = p.u.h0.interrupt_line;
++	if (dev->irq == 0xff)
++		dev->irq = 0;
++	dev->msi = false;
++
++	if (gPci->get_msi_count(p.bus, p.device, p.function) >= 1) {
++		uint32 vector;
++		if (gPci->configure_msi(p.bus, p.device, p.function, 1, &vector)
++				== B_OK) {
++			if (gPci->enable_msi(p.bus, p.device, p.function) == B_OK) {
++				dev->irq = vector;
++				dev->msi = true;
++			} else
++				gPci->unconfigure_msi(p.bus, p.device, p.function);
++		}
++	}
++	if (dev->irq == 0) {
++		ERROR("no interrupt (neither MSI nor a legacy line)\n");
++		return ENODEV;
++	}
++
++	status_t status = install_io_interrupt_handler(dev->irq,
++		sof_interrupt_handler, dev, 0);
++	if (status != B_OK) {
++		ERROR("install_io_interrupt_handler(%" B_PRIu32 ") failed: %s\n",
++			dev->irq, strerror(status));
++		if (dev->msi) {
++			gPci->disable_msi(p.bus, p.device, p.function);
++			gPci->unconfigure_msi(p.bus, p.device, p.function);
++			dev->msi = false;
++		}
++		return status;
++	}
++	dev->irq_installed = true;
++
++	uint16 cmd = sof_pci_read(dev, PCI_command, 2);
++	if (dev->msi)
++		cmd |= PCI_command_int_disable;
++	else
++		cmd &= ~PCI_command_int_disable;
++	gPci->write_pci_config(p.bus, p.device, p.function, PCI_command, 2, cmd);
++
++	TRACE("using %s interrupt %" B_PRIu32 "\n", dev->msi ? "MSI" : "legacy",
++		dev->irq);
++	return B_OK;
++}
++
++
++static void
++remove_interrupt(sof_device* dev)
++{
++	const pci_info& p = dev->pci;
++	if (dev->irq_installed) {
++		remove_io_interrupt_handler(dev->irq, sof_interrupt_handler, dev);
++		dev->irq_installed = false;
++	}
++	if (dev->msi) {
++		gPci->disable_msi(p.bus, p.device, p.function);
++		gPci->unconfigure_msi(p.bus, p.device, p.function);
++		dev->msi = false;
++	}
++}
++
++
++static bool
++is_auth_error(uint32 code)
++{
++	return code == HDA_DSP_ROM_CSE_VALIDATION_FAILED
++		|| code == HDA_DSP_ROM_CSE_ERROR
++		|| code == HDA_DSP_ROM_CSE_WRONG_RESPONSE;
++}
++
++
++status_t
++sof_hw_init(sof_device* dev)
++{
++	const pci_info& p = dev->pci;
++	status_t status;
++
++	TRACE("bring-up of PCI %u:%u:%u starts\n", p.bus, p.device, p.function);
++
++	dev->ipc_reply_sem = create_sem(0, "sof ipc reply");
++	dev->fw_ready_sem = create_sem(0, "sof fw ready");
++	dev->buffer_ready_sem = create_sem(0, "sof buffer ready");
++	if (dev->ipc_reply_sem < 0 || dev->fw_ready_sem < 0
++		|| dev->buffer_ready_sem < 0) {
++		status = B_NO_MORE_SEMS;
++		goto err;
++	}
++
++	gPci->set_powerstate(p.bus, p.device, p.function, PCI_pm_state_d0);
++
++	status = map_bar(dev, 0, "sof hda regs", &dev->bar0_area, &dev->bar0,
++		NULL);
++	if (status != B_OK)
++		goto err;
++	status = map_bar(dev, 4, "sof dsp regs", &dev->bar4_area, &dev->bar4,
++		&dev->bar4_size);
++	if (status != B_OK)
++		goto err;
++	if (dev->bar4_size < HDA_DSP_MBOX_OFFSET + 0x20000) {
++		ERROR("BAR4 too small (0x%lx)\n", dev->bar4_size);
++		status = ENODEV;
++		goto err;
++	}
++
++	{
++		uint16 cmd = sof_pci_read(dev, PCI_command, 2);
++		cmd |= PCI_command_master | PCI_command_memory;
++		gPci->write_pci_config(p.bus, p.device, p.function, PCI_command, 2,
++			cmd);
++	}
++
++	// interrupts off until the handler is there
++	dev->Write32(SOF_HDA_INTCTL, 0);
++
++	// Non-snooped traffic stays allowed (DEVC.NSNPEN set), as the firmware
++	// leaves it and Linux keeps it. With NSNPEN clear, hda's snooping quirk,
++	// the cAVS ROM stops after the first 32 KiB of the code loader DMA
++	// (FW_MANIFEST_LOADED, error 0) and the DSP never boots. Buffers the
++	// kernel alone touches are then mapped uncached.
++	sof_pci_update(dev, PCI_DEVC, PCI_DEVC_NSNPEN, PCI_DEVC_NSNPEN, 2);
++	dev->dma_snooping = (sof_pci_read(dev, PCI_DEVC, 2) & PCI_DEVC_NSNPEN)
++		== 0;
++	// clear TCSEL (hda_dsp_probe)
++	sof_pci_update(dev, PCI_TCSEL, 0x07, 0, 1);
++
++	{
++		uint16 gcap = dev->Read16(SOF_HDA_GCAP);
++		dev->num_capture = (gcap >> 8) & 0x0f;
++		dev->num_playback = (gcap >> 12) & 0x0f;
++		dev->num_streams = dev->num_capture + dev->num_playback;
++		dev->is_64_bit = (gcap & 1) != 0;
++		TRACE("GCAP 0x%04x: %" B_PRIu32 " playback, %" B_PRIu32 " capture "
++			"streams, 64-bit %s, DMA snooping %s\n", gcap, dev->num_playback,
++			dev->num_capture, dev->is_64_bit ? "yes" : "no",
++			dev->dma_snooping ? "yes" : "no");
++		if (dev->num_streams == 0 || dev->num_streams > SOF_MAX_STREAMS) {
++			status = ENODEV;
++			goto err;
++		}
++		for (uint32 i = 0; i < dev->num_streams; i++) {
++			sof_hda_stream& s = dev->streams[i];
++			s.index = i;
++			s.playback = i >= dev->num_capture;
++			s.tag = s.playback ? i - dev->num_capture + 1 : i + 1;
++			s.opened = false;
++			s.running = false;
++		}
++	}
++
++	status = ctrl_get_caps(dev);
++	if (status != B_OK)
++		goto err;
++
++	status = setup_interrupt(dev);
++	if (status != B_OK)
++		goto err;
++
++	status = ctrl_init_chip(dev);
++	if (status != B_OK)
++		goto err;
++
++	ctrl_ppcap_enable(dev, true);
++	ctrl_ppcap_int_enable(dev, true);
++
++	// amp stays in shutdown until playback runs
++	sof_speaker_amp_init(dev);
++
++	status = fw_load_first(dev, kSignedFirmware);
++	if (status == B_OK)
++		status = dsp_boot(dev);
++	if (status != B_OK && (dev->fw_data == NULL
++			|| is_auth_error(dev->cl_rom_error))) {
++		if (dev->fw_data != NULL) {
++			ERROR("ROM rejected the intel-signed image (error %" B_PRIu32
++				": %s); trying the community-signed one\n", dev->cl_rom_error,
++				rom_error_text(dev->cl_rom_error));
++		}
++		core_reset_power_down(dev, JSL_HOST_MANAGED_CORES_MASK);
++		ipc_int_enable(dev, false);
++		status = ctrl_init_chip(dev);
++		if (status == B_OK)
++			status = fw_load_first(dev, kCommunityFirmware);
++		if (status == B_OK)
++			status = dsp_boot(dev);
++	}
++	free(dev->fw_data);
++	dev->fw_data = NULL;
++	if (status != B_OK)
++		goto err;
++
++	status = sof_topology_setup(dev);
++	if (status != B_OK)
++		goto err;
++
++	dev->hw_ready = true;
++	TRACE("bring-up complete\n");
++	return B_OK;
++
++err:
++	ERROR("bring-up failed at an earlier step: %s\n", strerror(status));
++	sof_hw_uninit(dev);
++	return status;
++}
++
++
++void
++sof_hw_uninit(sof_device* dev)
++{
++	TRACE("teardown\n");
++
++	sof_pcm_close(dev);
++	sof_speaker_amp_uninit(dev);
++
++	if (dev->bar4 != NULL) {
++		ipc_int_enable(dev, false);
++		if (core_reset_power_down(dev, JSL_HOST_MANAGED_CORES_MASK) == B_OK)
++			TRACE("DSP cores powered down\n");
++		dev->cores_powered = false;
++	}
++	if (dev->bar0 != NULL) {
++		ctrl_ppcap_int_enable(dev, false);
++		ctrl_ppcap_enable(dev, false);
++		for (uint32 i = 0; i < dev->num_streams; i++) {
++			if (dev->streams[i].running)
++				sof_stream_trigger(dev, &dev->streams[i], false);
++		}
++		ctrl_stop_chip(dev);
++		dev->Write32(SOF_HDA_INTCTL, 0);
++		ctrl_clock_power_gating(dev, true);
++	}
++
++	remove_interrupt(dev);
++
++	for (uint32 i = 0; i < SOF_MAX_STREAMS; i++) {
++		sof_hda_stream& s = dev->streams[i];
++		if (s.bdl_area >= 0)
++			delete_area(s.bdl_area);
++		s.bdl_area = B_ERROR;
++		s.bdl = NULL;
++		s.opened = false;
++		s.running = false;
++	}
++
++	free(dev->fw_data);
++	dev->fw_data = NULL;
++
++	if (dev->ipc_reply_sem >= 0)
++		delete_sem(dev->ipc_reply_sem);
++	if (dev->fw_ready_sem >= 0)
++		delete_sem(dev->fw_ready_sem);
++	if (dev->buffer_ready_sem >= 0)
++		delete_sem(dev->buffer_ready_sem);
++	dev->ipc_reply_sem = dev->fw_ready_sem = dev->buffer_ready_sem = B_ERROR;
++
++	if (dev->bar4_area >= 0)
++		delete_area(dev->bar4_area);
++	if (dev->bar0_area >= 0)
++		delete_area(dev->bar0_area);
++	dev->bar4_area = dev->bar0_area = B_ERROR;
++	dev->bar4 = dev->bar0 = NULL;
++
++	dev->pp_cap = dev->spib_cap = dev->drsm_cap = 0;
++	dev->fw_ready = false;
++	dev->fw_panic = false;
++	dev->ipc_waiting = false;
++	dev->have_windows = false;
++	dev->host_box.size = dev->dsp_box.size = 0;
++	dev->topology_ready = false;
++	dev->hw_ready = false;
++}
+diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_ipc.h b/src/add-ons/kernel/drivers/audio/sof/sof_ipc.h
+new file mode 100644
+index 0000000000..e92ba122ec
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/sof_ipc.h
+@@ -0,0 +1,475 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * SOF IPC3 message layouts. These mirror the (GPL-2.0 OR BSD-3-Clause)
++ * Linux headers include/sound/sof/{header,info,topology,stream,dai,
++ * dai-intel,control,ext_manifest}.h and the firmware ABI 3.x; field
++ * names are kept so they can be compared one to one. Sizes are checked
++ * against what the Linux headers give (computed with a host compiler).
++ */
++#ifndef _SOF_IPC_H_
++#define _SOF_IPC_H_
++
++
++#include <SupportDefs.h>
++
++
++#define SOF_PACKED __attribute__((packed))
++
++/* Global message types (header.h) */
++#define SOF_GLB_TYPE_SHIFT			28
++#define SOF_GLB_TYPE_MASK			(0xfUL << SOF_GLB_TYPE_SHIFT)
++#define SOF_GLB_TYPE(x)				((uint32)(x) << SOF_GLB_TYPE_SHIFT)
++#define SOF_CMD_TYPE_SHIFT			16
++#define SOF_CMD_TYPE_MASK			(0xfffUL << SOF_CMD_TYPE_SHIFT)
++#define SOF_CMD_TYPE(x)				((uint32)(x) << SOF_CMD_TYPE_SHIFT)
++
++#define SOF_IPC_GLB_REPLY			SOF_GLB_TYPE(0x1)
++#define SOF_IPC_GLB_COMPOUND		SOF_GLB_TYPE(0x2)
++#define SOF_IPC_GLB_TPLG_MSG		SOF_GLB_TYPE(0x3)
++#define SOF_IPC_GLB_PM_MSG			SOF_GLB_TYPE(0x4)
++#define SOF_IPC_GLB_COMP_MSG		SOF_GLB_TYPE(0x5)
++#define SOF_IPC_GLB_STREAM_MSG		SOF_GLB_TYPE(0x6)
++#define SOF_IPC_FW_READY			SOF_GLB_TYPE(0x7)
++#define SOF_IPC_GLB_DAI_MSG			SOF_GLB_TYPE(0x8)
++#define SOF_IPC_GLB_TRACE_MSG		SOF_GLB_TYPE(0x9)
++
++#define SOF_IPC_TPLG_COMP_NEW		SOF_CMD_TYPE(0x001)
++#define SOF_IPC_TPLG_COMP_FREE		SOF_CMD_TYPE(0x002)
++#define SOF_IPC_TPLG_COMP_CONNECT	SOF_CMD_TYPE(0x003)
++#define SOF_IPC_TPLG_PIPE_NEW		SOF_CMD_TYPE(0x010)
++#define SOF_IPC_TPLG_PIPE_FREE		SOF_CMD_TYPE(0x011)
++#define SOF_IPC_TPLG_PIPE_COMPLETE	SOF_CMD_TYPE(0x013)
++#define SOF_IPC_TPLG_BUFFER_NEW		SOF_CMD_TYPE(0x020)
++#define SOF_IPC_TPLG_BUFFER_FREE	SOF_CMD_TYPE(0x021)
++
++#define SOF_IPC_COMP_SET_VALUE		SOF_CMD_TYPE(0x001)
++#define SOF_IPC_COMP_GET_VALUE		SOF_CMD_TYPE(0x002)
++
++#define SOF_IPC_DAI_CONFIG			SOF_CMD_TYPE(0x001)
++
++#define SOF_IPC_STREAM_PCM_PARAMS	SOF_CMD_TYPE(0x001)
++#define SOF_IPC_STREAM_PCM_PARAMS_REPLY SOF_CMD_TYPE(0x002)
++#define SOF_IPC_STREAM_PCM_FREE		SOF_CMD_TYPE(0x003)
++#define SOF_IPC_STREAM_TRIG_START	SOF_CMD_TYPE(0x004)
++#define SOF_IPC_STREAM_TRIG_STOP	SOF_CMD_TYPE(0x005)
++#define SOF_IPC_STREAM_POSITION		SOF_CMD_TYPE(0x00a)
++
++#define SOF_IPC_MSG_MAX_SIZE		384
++
++/* trace.h: panic messages from the DSP, in HIPCTDR */
++#define SOF_IPC_PANIC_MAGIC			0x0dead000
++#define SOF_IPC_PANIC_MAGIC_MASK	0x0ffff000
++#define SOF_IPC_PANIC_CODE_MASK		0x00000fff
++
++/* uapi/sound/sof/abi.h */
++#define SOF_ABI_MAJOR(v)			(((v) >> 24) & 0xff)
++#define SOF_ABI_MINOR(v)			(((v) >> 12) & 0xfff)
++#define SOF_ABI_PATCH(v)			((v) & 0xfff)
++#define SOF_ABI_VER(a, b, c)		(((a) << 24) | ((b) << 12) | (c))
++#define SOF_ABI_HOST_MAJOR			3
++
++
++struct sof_ipc_hdr {
++	uint32	size;
++} SOF_PACKED;
++
++struct sof_ipc_cmd_hdr {
++	uint32	size;
++	uint32	cmd;
++} SOF_PACKED;
++
++struct sof_ipc_reply {
++	struct sof_ipc_cmd_hdr hdr;
++	int32	error;
++} SOF_PACKED;
++
++
++/* info.h */
++struct sof_ipc_fw_version {
++	struct sof_ipc_hdr hdr;
++	uint16	major;
++	uint16	minor;
++	uint16	micro;
++	uint16	build;
++	uint8	date[12];
++	uint8	time[10];
++	uint8	tag[6];
++	uint32	abi_version;
++	uint32	src_hash;
++	uint32	reserved[3];
++} SOF_PACKED;
++
++struct sof_ipc_fw_ready {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	dspbox_offset;
++	uint32	hostbox_offset;
++	uint32	dspbox_size;
++	uint32	hostbox_size;
++	struct sof_ipc_fw_version version;
++	uint64	flags;
++	uint32	reserved[4];
++} SOF_PACKED;
++
++enum sof_ipc_region {
++	SOF_IPC_REGION_DOWNBOX = 0,
++	SOF_IPC_REGION_UPBOX,
++	SOF_IPC_REGION_TRACE,
++	SOF_IPC_REGION_DEBUG,
++	SOF_IPC_REGION_STREAM,
++	SOF_IPC_REGION_REGS,
++	SOF_IPC_REGION_EXCEPTION,
++};
++
++#define SOF_IPC_EXT_WINDOW			1
++#define SOF_IPC_MAX_ELEMS			16
++
++struct sof_ipc_ext_data_hdr {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	type;
++} SOF_PACKED;
++
++struct sof_ipc_window_elem {
++	struct sof_ipc_hdr hdr;
++	uint32	type;
++	uint32	id;
++	uint32	flags;
++	uint32	size;
++	uint32	offset;
++} SOF_PACKED;
++
++struct sof_ipc_window {
++	struct sof_ipc_ext_data_hdr ext_hdr;
++	uint32	num_windows;
++	struct sof_ipc_window_elem window[SOF_IPC_MAX_ELEMS];
++} SOF_PACKED;
++
++
++/* ext_manifest.h */
++#define SOF_EXT_MAN_MAGIC_NUMBER	0x6e614d58	/* "XMan" */
++#define SOF_EXT_MAN_ELEM_FW_VERSION	0
++#define SOF_EXT_MAN_ELEM_WINDOW		1
++
++struct sof_ext_man_header {
++	uint32	magic;
++	uint32	full_size;
++	uint32	header_size;
++	uint32	header_version;
++} SOF_PACKED;
++
++struct sof_ext_man_elem_header {
++	uint32	type;
++	uint32	size;
++} SOF_PACKED;
++
++
++/* topology.h */
++enum sof_comp_type {
++	SOF_COMP_NONE = 0,
++	SOF_COMP_HOST,
++	SOF_COMP_DAI,
++	SOF_COMP_SG_HOST,
++	SOF_COMP_SG_DAI,
++	SOF_COMP_VOLUME,
++	SOF_COMP_MIXER,
++	SOF_COMP_MUX,
++	SOF_COMP_SRC,
++	SOF_COMP_DEPRECATED0,
++	SOF_COMP_TONE,
++	SOF_COMP_DEPRECATED1,
++	SOF_COMP_BUFFER,
++};
++
++#define SOF_UUID_SIZE				16
++
++struct sof_ipc_comp {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	id;
++	uint32	type;
++	uint32	pipeline_id;
++	uint32	core;
++	uint32	ext_data_length;
++} SOF_PACKED;
++
++struct sof_ipc_buffer {
++	struct sof_ipc_comp comp;
++	uint32	size;
++	uint32	caps;
++	uint32	flags;
++	uint32	reserved;
++} SOF_PACKED;
++
++struct sof_ipc_comp_config {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	periods_sink;
++	uint32	periods_source;
++	uint32	reserved1;
++	uint32	frame_fmt;
++	uint32	xrun_action;
++	uint32	reserved[2];
++} SOF_PACKED;
++
++struct sof_ipc_comp_host {
++	struct sof_ipc_comp comp;
++	struct sof_ipc_comp_config config;
++	uint32	direction;
++	uint32	no_irq;
++	uint32	dmac_config;
++} SOF_PACKED;
++
++struct sof_ipc_comp_dai {
++	struct sof_ipc_comp comp;
++	struct sof_ipc_comp_config config;
++	uint32	direction;
++	uint32	dai_index;
++	uint32	type;
++	uint32	reserved;
++} SOF_PACKED;
++
++enum sof_volume_ramp {
++	SOF_VOLUME_LINEAR = 0,
++	SOF_VOLUME_LOG,
++	SOF_VOLUME_LINEAR_ZC,
++	SOF_VOLUME_LOG_ZC,
++};
++
++struct sof_ipc_comp_volume {
++	struct sof_ipc_comp comp;
++	struct sof_ipc_comp_config config;
++	uint32	channels;
++	uint32	min_value;
++	uint32	max_value;
++	uint32	ramp;
++	uint32	initial_ramp;
++} SOF_PACKED;
++
++/* A component message followed by its extended data (the UUID), as
++   sof_comp_alloc() in ipc3-topology.c builds it. */
++struct sof_ipc_comp_host_ext {
++	struct sof_ipc_comp_host host;
++	uint8	uuid[SOF_UUID_SIZE];
++} SOF_PACKED;
++
++struct sof_ipc_comp_dai_ext {
++	struct sof_ipc_comp_dai dai;
++	uint8	uuid[SOF_UUID_SIZE];
++} SOF_PACKED;
++
++struct sof_ipc_comp_volume_ext {
++	struct sof_ipc_comp_volume volume;
++	uint8	uuid[SOF_UUID_SIZE];
++} SOF_PACKED;
++
++enum sof_ipc_pipe_sched_time_domain {
++	SOF_TIME_DOMAIN_DMA = 0,
++	SOF_TIME_DOMAIN_TIMER,
++};
++
++struct sof_ipc_pipe_new {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	comp_id;
++	uint32	pipeline_id;
++	uint32	sched_id;
++	uint32	core;
++	uint32	period;
++	uint32	priority;
++	uint32	period_mips;
++	uint32	frames_per_sched;
++	uint32	xrun_limit_usecs;
++	uint32	time_domain;
++} SOF_PACKED;
++
++struct sof_ipc_pipe_ready {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	comp_id;
++} SOF_PACKED;
++
++struct sof_ipc_pipe_comp_connect {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	source_id;
++	uint32	sink_id;
++} SOF_PACKED;
++
++struct sof_ipc_free {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	id;
++} SOF_PACKED;
++
++
++/* stream.h */
++enum sof_ipc_frame {
++	SOF_IPC_FRAME_S16_LE = 0,
++	SOF_IPC_FRAME_S24_4LE,
++	SOF_IPC_FRAME_S32_LE,
++	SOF_IPC_FRAME_FLOAT,
++};
++
++#define SOF_IPC_BUFFER_INTERLEAVED	0
++#define SOF_IPC_STREAM_PLAYBACK		0
++#define SOF_IPC_STREAM_CAPTURE		1
++#define SOF_IPC_MAX_CHANNELS		8
++
++struct sof_ipc_host_buffer {
++	struct sof_ipc_hdr hdr;
++	uint32	phy_addr;
++	uint32	pages;
++	uint32	size;
++	uint32	reserved[3];
++} SOF_PACKED;
++
++struct sof_ipc_stream_params {
++	struct sof_ipc_hdr hdr;
++	struct sof_ipc_host_buffer buffer;
++	uint32	direction;
++	uint32	frame_fmt;
++	uint32	buffer_fmt;
++	uint32	rate;
++	uint16	stream_tag;
++	uint16	channels;
++	uint16	sample_valid_bytes;
++	uint16	sample_container_bytes;
++	uint32	host_period_bytes;
++	uint16	no_stream_position;
++	uint8	cont_update_posn;
++	uint8	reserved0;
++	int16	ext_data_length;
++	uint8	reserved[2];
++	uint16	chmap[SOF_IPC_MAX_CHANNELS];
++} SOF_PACKED;
++
++struct sof_ipc_pcm_params {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	comp_id;
++	uint32	flags;
++	uint32	reserved[2];
++	struct sof_ipc_stream_params params;
++} SOF_PACKED;
++
++struct sof_ipc_pcm_params_reply {
++	struct sof_ipc_reply rhdr;
++	uint32	comp_id;
++	uint32	posn_offset;
++} SOF_PACKED;
++
++struct sof_ipc_stream {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	comp_id;
++} SOF_PACKED;
++
++
++/* dai.h / dai-intel.h */
++#define SOF_DAI_INTEL_SSP			1
++
++#define SOF_DAI_FMT_I2S				1
++#define SOF_DAI_FMT_NB_NF			(0 << 8)
++#define SOF_DAI_FMT_CBP_CFP			(0 << 12)
++#define SOF_DAI_FMT_CBC_CFC			(4 << 12)
++
++#define SOF_DAI_CONFIG_FLAGS_NONE		0
++#define SOF_DAI_CONFIG_FLAGS_HW_PARAMS	(1 << 0)
++#define SOF_DAI_CONFIG_FLAGS_HW_FREE	(1 << 1)
++
++struct sof_ipc_dai_ssp_params {
++	struct sof_ipc_hdr hdr;
++	uint16	reserved1;
++	uint16	mclk_id;
++	uint32	mclk_rate;
++	uint32	fsync_rate;
++	uint32	bclk_rate;
++	uint32	tdm_slots;
++	uint32	rx_slots;
++	uint32	tx_slots;
++	uint32	sample_valid_bits;
++	uint16	tdm_slot_width;
++	uint16	reserved2;
++	uint32	mclk_direction;
++	uint16	frame_pulse_width;
++	uint16	tdm_per_slot_padding_flag;
++	uint32	clks_control;
++	uint32	quirks;
++	uint32	bclk_delay;
++} SOF_PACKED;
++
++/* The Linux union is as big as its largest member (164 bytes). The DSP
++   reads hdr.size bytes, so the size must match exactly what Linux sends. */
++#define SOF_DAI_CONFIG_UNION_SIZE	164
++
++struct sof_ipc_dai_config {
++	struct sof_ipc_cmd_hdr hdr;
++	uint32	type;
++	uint32	dai_index;
++	uint16	format;
++	uint8	group_id;
++	uint8	flags;
++	uint32	reserved[8];
++	union {
++		struct sof_ipc_dai_ssp_params ssp;
++		uint8 raw[SOF_DAI_CONFIG_UNION_SIZE];
++	};
++} SOF_PACKED;
++
++
++/* control.h */
++enum sof_ipc_ctrl_type {
++	SOF_CTRL_TYPE_VALUE_CHAN_GET = 0,
++	SOF_CTRL_TYPE_VALUE_CHAN_SET,
++};
++
++enum sof_ipc_ctrl_cmd {
++	SOF_CTRL_CMD_VOLUME = 0,
++	SOF_CTRL_CMD_ENUM,
++	SOF_CTRL_CMD_SWITCH,
++	SOF_CTRL_CMD_BINARY,
++};
++
++struct sof_ipc_ctrl_value_chan {
++	uint32	channel;
++	uint32	value;
++} SOF_PACKED;
++
++struct sof_ipc_ctrl_data {
++	struct sof_ipc_reply rhdr;
++	uint32	comp_id;
++	uint32	type;
++	uint32	cmd;
++	uint32	index;
++	struct sof_ipc_host_buffer buffer;
++	uint32	num_elems;
++	uint32	elems_remaining;
++	uint32	msg_index;
++	uint32	reserved[6];
++	/* followed by num_elems struct sof_ipc_ctrl_value_chan */
++} SOF_PACKED;
++
++struct sof_ipc_ctrl_data_stereo {
++	struct sof_ipc_ctrl_data data;
++	struct sof_ipc_ctrl_value_chan chanv[2];
++} SOF_PACKED;
++
++
++/* Sizes as given by the Linux headers */
++static_assert(sizeof(struct sof_ipc_reply) == 12, "sof_ipc_reply");
++static_assert(sizeof(struct sof_ipc_fw_version) == 60, "fw_version");
++static_assert(sizeof(struct sof_ipc_fw_ready) == 108, "fw_ready");
++static_assert(sizeof(struct sof_ipc_window_elem) == 24, "window_elem");
++static_assert(sizeof(struct sof_ipc_window) == 400, "window");
++static_assert(sizeof(struct sof_ipc_comp) == 28, "comp");
++static_assert(sizeof(struct sof_ipc_comp_config) == 36, "comp_config");
++static_assert(sizeof(struct sof_ipc_comp_host) == 76, "comp_host");
++static_assert(sizeof(struct sof_ipc_comp_dai) == 80, "comp_dai");
++static_assert(sizeof(struct sof_ipc_comp_volume) == 84, "comp_volume");
++static_assert(sizeof(struct sof_ipc_buffer) == 44, "buffer");
++static_assert(sizeof(struct sof_ipc_pipe_new) == 48, "pipe_new");
++static_assert(sizeof(struct sof_ipc_pipe_ready) == 12, "pipe_ready");
++static_assert(sizeof(struct sof_ipc_pipe_comp_connect) == 16, "connect");
++static_assert(sizeof(struct sof_ipc_stream_params) == 84, "stream_params");
++static_assert(sizeof(struct sof_ipc_pcm_params) == 108, "pcm_params");
++static_assert(sizeof(struct sof_ipc_pcm_params_reply) == 20, "params_reply");
++static_assert(sizeof(struct sof_ipc_stream) == 12, "stream");
++static_assert(sizeof(struct sof_ipc_dai_ssp_params) == 60, "ssp_params");
++static_assert(sizeof(struct sof_ipc_dai_config) == 216, "dai_config");
++static_assert(sizeof(struct sof_ipc_ctrl_data) == 92, "ctrl_data");
++
++
++#endif	/* _SOF_IPC_H_ */
+diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_multi.cpp b/src/add-ons/kernel/drivers/audio/sof/sof_multi.cpp
+new file mode 100644
+index 0000000000..e575b4348f
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/sof_multi.cpp
+@@ -0,0 +1,401 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * multi_audio interface: one stereo playback pair, 48 kHz, 32-bit signed
++ * (s32le, what the PGA of the topology takes), modelled on the hda driver.
++ * Mixer: an "Output" group with mute and a stereo gain (-64..0 dB in 2 dB
++ * steps, the PGA's TLV), sent to the DSP as COMP_SET_VALUE.
++ */
++
++
++#include "driver.h"
++
++#include <kernel.h>
++
++
++#define MULTI_CONTROL_FIRSTID	1024
++#define MULTI_CONTROL_MASTERID	0
++
++#define SOF_MIN_BUFFERS			2
++#define SOF_DEFAULT_FRAMES		1024
++#define SOF_MIN_FRAMES			64
++#define SOF_MAX_FRAMES			8192
++#define SOF_EXCHANGE_TIMEOUT	1000000	/* 1 s without a buffer interrupt */
++
++#define SOF_VOLUME_MIN_DB		-64.0f
++#define SOF_VOLUME_STEP_DB		2.0f
++
++enum {
++	kControlGroup = 0,
++	kControlMute,
++	kControlGainLeft,
++	kControlGainRight,
++	kControlCount
++};
++
++
++static multi_channel_info sChannels[] = {
++	{  0, B_MULTI_OUTPUT_CHANNEL,	B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS, 0 },
++	{  1, B_MULTI_OUTPUT_CHANNEL,	B_CHANNEL_RIGHT | B_CHANNEL_STEREO_BUS, 0 },
++	{  2, B_MULTI_OUTPUT_BUS,		B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS,
++			B_CHANNEL_MINI_JACK_STEREO },
++	{  3, B_MULTI_OUTPUT_BUS,		B_CHANNEL_RIGHT | B_CHANNEL_STEREO_BUS,
++			B_CHANNEL_MINI_JACK_STEREO },
++};
++
++
++static status_t
++get_description(sof_device* dev, multi_description* data)
++{
++	data->interface_version = B_CURRENT_INTERFACE_VERSION;
++	data->interface_minimum = B_CURRENT_INTERFACE_VERSION;
++
++	strcpy(data->friendly_name, "Intel SOF Speaker");
++	strcpy(data->vendor_info, "Haiku");
++
++	data->output_channel_count = 2;
++	data->output_bus_channel_count = 2;
++	data->input_channel_count = 0;
++	data->input_bus_channel_count = 0;
++	data->aux_bus_channel_count = 0;
++
++	if (data->request_channel_count >= (int32)B_COUNT_OF(sChannels))
++		memcpy(data->channels, &sChannels, sizeof(sChannels));
++
++	data->output_rates = B_SR_48000;
++	data->output_formats = B_FMT_32BIT;
++	data->input_rates = 0;
++	data->input_formats = 0;
++	data->max_cvsr_rate = 0;
++	data->min_cvsr_rate = 0;
++
++	data->lock_sources = B_MULTI_LOCK_INTERNAL;
++	data->timecode_sources = 0;
++	data->interface_flags = B_MULTI_INTERFACE_PLAYBACK;
++	data->start_latency = 30000;
++
++	strcpy(data->control_panel, "");
++	return B_OK;
++}
++
++
++static status_t
++get_enabled_channels(sof_device* dev, multi_channel_enable* data)
++{
++	data->lock_source = B_MULTI_LOCK_INTERNAL;
++	return B_OK;
++}
++
++
++static status_t
++get_global_format(sof_device* dev, multi_format_info* data)
++{
++	data->output_latency = 0;
++	data->input_latency = 0;
++	data->timecode_kind = 0;
++	data->output.format = B_FMT_32BIT;
++	data->output.rate = B_SR_48000;
++	data->input.format = 0;
++	data->input.rate = 0;
++	return B_OK;
++}
++
++
++static status_t
++set_global_format(sof_device* dev, multi_format_info* data)
++{
++	// only one format: the pipeline is fixed to 48 kHz s32le
++	if (data->output.format != B_FMT_32BIT || data->output.rate != B_SR_48000) {
++		TRACE("set_global_format: format 0x%" B_PRIx32 " rate 0x%" B_PRIx32
++			" requested, staying at 48 kHz 32-bit\n", data->output.format,
++			data->output.rate);
++	}
++	return B_OK;
++}
++
++
++static void
++make_control(multi_mix_control& c, uint32 index, int32 parent, uint32 flags,
++	strind_id string, const char* name)
++{
++	memset(&c, 0, sizeof(c));
++	c.id = MULTI_CONTROL_FIRSTID + index;
++	c.parent = parent;
++	c.flags = flags;
++	c.master = MULTI_CONTROL_MASTERID;
++	c.string = string;
++	if (name != NULL)
++		strlcpy(c.name, name, sizeof(c.name));
++}
++
++
++static status_t
++list_mix_controls(sof_device* dev, multi_mix_control_info* mmci)
++{
++	if (mmci->control_count < kControlCount)
++		return B_ERROR;
++	multi_mix_control* mmc = mmci->controls;
++
++	make_control(mmc[kControlGroup], kControlGroup, 0, B_MULTI_MIX_GROUP,
++		S_OUTPUT, NULL);
++	int32 group = mmc[kControlGroup].id;
++
++	make_control(mmc[kControlMute], kControlMute, group, B_MULTI_MIX_ENABLE,
++		S_MUTE, NULL);
++
++	for (uint32 i = kControlGainLeft; i <= kControlGainRight; i++) {
++		make_control(mmc[i], i, group, B_MULTI_MIX_GAIN, S_null, "Gain");
++		mmc[i].gain.min_gain = SOF_VOLUME_MIN_DB;
++		mmc[i].gain.max_gain = 0.0f;
++		mmc[i].gain.granularity = SOF_VOLUME_STEP_DB;
++	}
++	mmc[kControlGainRight].master = mmc[kControlGainLeft].id;
++
++	mmci->control_count = kControlCount;
++	return B_OK;
++}
++
++
++static status_t
++list_mix_connections(sof_device* dev, multi_mix_connection_info* data)
++{
++	int32 count = 0;
++	if (user_memcpy(&data->actual_count, &count, sizeof(count)) != B_OK)
++		return B_BAD_ADDRESS;
++	return B_OK;
++}
++
++
++static status_t
++list_mix_channels(sof_device* dev, multi_mix_channel_info* data)
++{
++	return B_OK;
++}
++
++
++static float
++index_to_db(uint32 index)
++{
++	// index 0 is mute in the table; for the slider it means -64 dB
++	if (index == 0)
++		return SOF_VOLUME_MIN_DB;
++	return SOF_VOLUME_MIN_DB + (index - 1) * SOF_VOLUME_STEP_DB;
++}
++
++
++static uint32
++db_to_index(float db)
++{
++	if (db >= 0.0f)
++		return B_COUNT_OF(kSofVolumeTable) - 1;
++	if (db <= SOF_VOLUME_MIN_DB)
++		return 1;
++	return 1 + (uint32)((db - SOF_VOLUME_MIN_DB) / SOF_VOLUME_STEP_DB + 0.5f);
++}
++
++
++static status_t
++get_mix(sof_device* dev, multi_mix_value_info* mmvi)
++{
++	for (int32 i = 0; i < mmvi->item_count; i++) {
++		int32 id = mmvi->values[i].id - MULTI_CONTROL_FIRSTID;
++		switch (id) {
++			case kControlMute:
++				mmvi->values[i].enable = dev->mute;
++				break;
++			case kControlGainLeft:
++			case kControlGainRight:
++				mmvi->values[i].gain = index_to_db(
++					dev->volume_db_index[id - kControlGainLeft]);
++				break;
++			default:
++				break;
++		}
++	}
++	return B_OK;
++}
++
++
++static status_t
++set_mix(sof_device* dev, multi_mix_value_info* mmvi)
++{
++	bool changed = false;
++	for (int32 i = 0; i < mmvi->item_count; i++) {
++		int32 id = mmvi->values[i].id - MULTI_CONTROL_FIRSTID;
++		switch (id) {
++			case kControlMute:
++				if (dev->mute != mmvi->values[i].enable) {
++					dev->mute = mmvi->values[i].enable;
++					changed = true;
++				}
++				break;
++			case kControlGainLeft:
++			case kControlGainRight:
++			{
++				uint32 index = db_to_index(mmvi->values[i].gain);
++				if (dev->volume_db_index[id - kControlGainLeft] != index) {
++					dev->volume_db_index[id - kControlGainLeft] = index;
++					changed = true;
++				}
++				break;
++			}
++			default:
++				break;
++		}
++	}
++	if (changed && dev->topology_ready)
++		return sof_topology_set_volume(dev);
++	return B_OK;
++}
++
++
++static status_t
++get_buffers(sof_device* dev, multi_buffer_list* data)
++{
++	int32 buffers = data->request_playback_buffers;
++	if (buffers < SOF_MIN_BUFFERS || buffers > SOF_MAX_PLAY_BUFFERS)
++		buffers = SOF_MIN_BUFFERS;
++	uint32 frames = data->request_playback_buffer_size;
++	if (frames == 0)
++		frames = SOF_DEFAULT_FRAMES;
++	if (frames < SOF_MIN_FRAMES || frames > SOF_MAX_FRAMES)
++		return B_BAD_VALUE;
++	// a 32-bit stereo frame is 8 bytes; keep each buffer 128 byte aligned
++	frames = (frames + 15) & ~15u;
++	if (data->request_playback_channels != 0
++		&& data->request_playback_channels != 2) {
++		TRACE("get_buffers: %" B_PRId32 " channels requested, using 2\n",
++			data->request_playback_channels);
++	}
++
++	data->return_playback_buffers = buffers;
++	data->return_playback_channels = 2;
++	data->return_playback_buffer_size = frames;
++	data->return_record_buffers = 0;
++	data->return_record_channels = 0;
++	data->return_record_buffer_size = 0;
++	data->flags = B_MULTI_BUFFER_PLAYBACK;
++
++	// a new buffer layout means new PCM params
++	sof_pcm_close(dev);
++	dev->play_num_buffers = buffers;
++	dev->play_buffer_frames = frames;
++	dev->play_channels = 2;
++	dev->play_sample_size = 4;
++
++	status_t status = sof_pcm_open(dev);
++	if (status != B_OK) {
++		ERROR("setting up the playback stream failed: %s\n", strerror(status));
++		sof_pcm_close(dev);
++		return status;
++	}
++
++	TRACE("playback: %" B_PRId32 " buffers of %" B_PRIu32 " frames\n",
++		buffers, frames);
++
++	uint32 sampleSize = dev->play_sample_size;
++	for (int32 i = 0; i < buffers; i++) {
++		struct buffer_desc descs[2];
++		for (int32 c = 0; c < 2; c++) {
++			descs[c].base = (char*)dev->play_buffers[i] + sampleSize * c;
++			descs[c].stride = sampleSize * 2;
++		}
++		if (!IS_USER_ADDRESS(data->playback_buffers[i])
++			|| user_memcpy(data->playback_buffers[i], descs, sizeof(descs))
++				< B_OK) {
++			return B_BAD_ADDRESS;
++		}
++	}
++	return B_OK;
++}
++
++
++static status_t
++buffer_exchange(sof_device* dev, multi_buffer_info* data)
++{
++	multi_buffer_info info;
++
++	if (!dev->pcm_params_sent)
++		return B_ERROR;
++
++	if (!dev->pcm_running) {
++		MutexLocker locker(dev->lock);
++		status_t status = sof_pcm_start(dev);
++		if (status != B_OK) {
++			ERROR("starting playback failed: %s\n", strerror(status));
++			return status;
++		}
++	}
++
++	if (user_memcpy(&info, data, sizeof(info)) < B_OK)
++		return B_BAD_ADDRESS;
++
++	status_t err = acquire_sem_etc(dev->buffer_ready_sem, 1,
++		B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, SOF_EXCHANGE_TIMEOUT);
++	if (err == B_TIMED_OUT && dev->play_stream != NULL && dev->bar0 != NULL) {
++		uint32 sd = SOF_STREAM_SD_OFFSET(dev->play_stream->index);
++		ERROR("no buffer interrupt for 1 s: CTL/STS 0x%08" B_PRIx32 " LPIB 0x%"
++			B_PRIx32 " INTCTL 0x%08" B_PRIx32 " INTSTS 0x%08" B_PRIx32 "\n",
++			dev->Read32(sd + SOF_HDA_SD_CTL), dev->Read32(sd + SOF_HDA_SD_LPIB),
++			dev->Read32(SOF_HDA_INTCTL), dev->Read32(SOF_HDA_INTSTS));
++	}
++	if (err != B_OK)
++		return err;
++	if (!dev->pcm_running)
++		return B_INTERRUPTED;
++
++	cpu_status state = disable_interrupts();
++	acquire_spinlock(&dev->play_lock);
++	info.playback_buffer_cycle = dev->buffer_cycle % dev->play_num_buffers;
++	info.played_real_time = dev->real_time;
++	info.played_frames_count = dev->frames_count;
++	release_spinlock(&dev->play_lock);
++	restore_interrupts(state);
++
++	if (user_memcpy(data, &info, sizeof(info)) < B_OK)
++		return B_BAD_ADDRESS;
++	return B_OK;
++}
++
++
++static status_t
++buffer_force_stop(sof_device* dev)
++{
++	sof_playback_stop(dev);
++	return B_OK;
++}
++
++
++void
++sof_playback_stop(sof_device* dev)
++{
++	{
++		MutexLocker locker(dev->lock);
++		if (dev->hw_ready)
++			sof_pcm_stop(dev);
++	}
++	if (dev->buffer_ready_sem >= 0)
++		release_sem_etc(dev->buffer_ready_sem, 1, 0);
++}
++
++
++#define cookie_type sof_device
++#include "../generic/multi.c"
++
++
++status_t
++sof_multi_control(sof_device* dev, uint32 op, void* arg, size_t len)
++{
++	switch (op) {
++		case B_MULTI_BUFFER_EXCHANGE:
++		case B_MULTI_BUFFER_FORCE_STOP:
++			// must not hold the device lock while waiting for a buffer
++			return multi_audio_control_generic(dev, op, arg, len);
++	}
++
++	MutexLocker locker(dev->lock);
++	if (!dev->hw_ready)
++		return B_NO_INIT;
++	return multi_audio_control_generic(dev, op, arg, len);
++}
+diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_regs.h b/src/add-ons/kernel/drivers/audio/sof/sof_regs.h
+new file mode 100644
+index 0000000000..a6a1612e09
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/sof_regs.h
+@@ -0,0 +1,203 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * Register definitions for the Intel cAVS 2.x audio DSP behind the HD Audio
++ * controller. Values come from Linux sound/soc/sof/intel/hda.h and
++ * include/sound/hda_register.h (names kept with an SOF_/HDA_ prefix).
++ */
++#ifndef _SOF_REGS_H_
++#define _SOF_REGS_H_
++
++
++/* PCI configuration space */
++#define PCI_TCSEL					0x44
++#define PCI_PGCTL					PCI_TCSEL
++#define PCI_PGCTL_ADSPPGD			(1 << 2)
++#define PCI_CGCTL					0x48
++#define PCI_CGCTL_ADSPDCGE			(1 << 1)
++#define PCI_CGCTL_MISCBDCGE			(1 << 6)
++#define PCI_DEVC					0x78
++#define PCI_DEVC_NSNPEN				(1 << 11)
++
++
++/* BAR0: HD Audio controller */
++#define SOF_HDA_GCAP				0x00
++#define SOF_HDA_GCTL				0x08
++#define SOF_HDA_GCTL_RESET			(1 << 0)
++#define SOF_HDA_GCTL_UNSOL			(1 << 8)
++#define SOF_HDA_WAKESTS				0x0e
++#define SOF_HDA_WAKESTS_INT_MASK	0xff
++#define SOF_HDA_LLCH				0x14
++#define SOF_HDA_INTCTL				0x20
++#define SOF_HDA_INTSTS				0x24
++#define SOF_HDA_INT_GLOBAL_EN		(1u << 31)
++#define SOF_HDA_INT_CTRL_EN			(1u << 30)
++#define SOF_HDA_INT_ALL_STREAM		0xff
++#define SOF_HDA_INTSTS_GIS			(1u << 31)
++#define SOF_HDA_RIRBSTS				0x5d
++#define SOF_HDA_VS_EM2				0x1030
++#define SOF_HDA_VS_EM2_L1SEN		(1 << 13)
++
++/* capability list */
++#define SOF_HDA_CAP_ID_SHIFT		16
++#define SOF_HDA_CAP_ID_MASK			(0xfff << SOF_HDA_CAP_ID_SHIFT)
++#define SOF_HDA_CAP_NEXT_MASK		0xffff
++#define SOF_HDA_MAX_CAPS			10
++#define SOF_HDA_GTS_CAP_ID			0x1
++#define SOF_HDA_ML_CAP_ID			0x2
++#define SOF_HDA_PP_CAP_ID			0x3
++#define SOF_HDA_SPIB_CAP_ID			0x4
++#define SOF_HDA_DRSM_CAP_ID			0x5
++
++/* processing pipe capability (offsets from the PP capability) */
++#define SOF_HDA_REG_PP_PPCH			0x10
++#define SOF_HDA_REG_PP_PPCTL		0x04
++#define SOF_HDA_REG_PP_PPSTS		0x08
++#define SOF_HDA_PPCTL_PIE			(1u << 31)
++#define SOF_HDA_PPCTL_GPROCEN		(1u << 30)
++
++/* software position in buffer capability (offsets from the SPIB cap) */
++#define SOF_HDA_SPIB_SPBFCCTL		0x04
++#define SOF_HDA_SPIB_BASE			0x08
++#define SOF_HDA_SPIB_INTERVAL		0x08
++#define SOF_HDA_SPIB_SPIB			0x00
++
++/* stream descriptors */
++#define SOF_HDA_STREAM_BASE			0x80
++#define SOF_HDA_STREAM_SIZE			0x20
++#define SOF_STREAM_SD_OFFSET(index)	(SOF_HDA_STREAM_BASE \
++	+ SOF_HDA_STREAM_SIZE * (index))
++
++#define SOF_HDA_SD_CTL				0x00
++#define SOF_HDA_SD_STS				0x03
++#define SOF_HDA_SD_LPIB				0x04
++#define SOF_HDA_SD_CBL				0x08
++#define SOF_HDA_SD_LVI				0x0c
++#define SOF_HDA_SD_FIFOSIZE			0x10
++#define SOF_HDA_SD_FORMAT			0x12
++#define SOF_HDA_SD_BDLPL			0x18
++#define SOF_HDA_SD_BDLPU			0x1c
++
++#define SOF_HDA_SD_CTL_SRST			0x01
++#define SOF_HDA_SD_CTL_DMA_START	0x02
++#define SOF_HDA_CL_DMA_SD_INT_DESC_ERR	0x10
++#define SOF_HDA_CL_DMA_SD_INT_FIFO_ERR	0x08
++#define SOF_HDA_CL_DMA_SD_INT_COMPLETE	0x04
++#define SOF_HDA_CL_DMA_SD_INT_MASK	(SOF_HDA_CL_DMA_SD_INT_DESC_ERR \
++	| SOF_HDA_CL_DMA_SD_INT_FIFO_ERR | SOF_HDA_CL_DMA_SD_INT_COMPLETE)
++#define SOF_HDA_CL_SD_CTL_STREAM_TAG_SHIFT	20
++#define SOF_HDA_CL_SD_CTL_STREAM_TAG_MASK	(0xfu << 20)
++	/* the STS byte lives in bits 31:24 of the 32-bit CTL access */
++#define SOF_HDA_SD_CTL_STS_BYTE		0xff000000u
++
++/* SDxFMT */
++#define SDnFMT_BASE(x)				((x) << 14)
++#define SDnFMT_MULT(x)				(((x) - 1) << 11)
++#define SDnFMT_DIV(x)				(((x) - 1) << 8)
++#define SDnFMT_BITS(x)				((x) << 4)
++#define SDnFMT_CHAN(x)				((x) << 0)
++#define HDA_CL_STREAM_FORMAT		0x40
++
++
++/* BAR4: DSP */
++#define HDA_DSP_REG_ADSPCS			0x04
++#define HDA_DSP_REG_ADSPIC			0x08
++#define HDA_DSP_REG_ADSPIS			0x0c
++#define HDA_DSP_ADSPIC_IPC			(1 << 0)
++#define HDA_DSP_ADSPIS_IPC			(1 << 0)
++#define HDA_DSP_ADSPIS_CL_DMA		(1 << 1)
++
++#define HDA_DSP_ADSPCS_CRST_MASK(cm)	((cm) << 0)
++#define HDA_DSP_ADSPCS_CSTALL_MASK(cm)	((cm) << 8)
++#define HDA_DSP_ADSPCS_SPA_MASK(cm)		((cm) << 16)
++#define HDA_DSP_ADSPCS_CPA_MASK(cm)		((cm) << 24)
++
++/* cAVS 1.8+ IPC registers (CNL_*) */
++#define CNL_DSP_REG_HIPCTDR			0xc0
++#define CNL_DSP_REG_HIPCTDA			0xc4
++#define CNL_DSP_REG_HIPCTDD			0xc8
++#define CNL_DSP_REG_HIPCIDR			0xd0
++#define CNL_DSP_REG_HIPCIDA			0xd4
++#define CNL_DSP_REG_HIPCIDD			0xd8
++#define CNL_DSP_REG_HIPCCTL			0xe8
++
++#define CNL_DSP_REG_HIPCIDR_BUSY	(1u << 31)
++#define CNL_DSP_REG_HIPCIDR_MSG_MASK	0x7fffffff
++#define CNL_DSP_REG_HIPCIDA_DONE	(1u << 31)
++#define CNL_DSP_REG_HIPCIDA_MSG_MASK	0x7fffffff
++#define CNL_DSP_REG_HIPCCTL_DONE	(1 << 1)
++#define CNL_DSP_REG_HIPCCTL_BUSY	(1 << 0)
++#define CNL_DSP_REG_HIPCTDR_BUSY	(1u << 31)
++#define CNL_DSP_REG_HIPCTDR_MSG_MASK	0x7fffffff
++#define CNL_DSP_REG_HIPCTDA_DONE	(1u << 31)
++#define CNL_DSP_REG_HIPCTDD_MSG_MASK	0x7fffffff
++
++/* SRAM windows */
++#define SRAM_WINDOW_OFFSET(x)		(0x80000 + (x) * 0x20000)
++#define HDA_DSP_MBOX_OFFSET			SRAM_WINDOW_OFFSET(0)
++#define HDA_DSP_SRAM_REG_ROM_STATUS	(HDA_DSP_MBOX_OFFSET + 0x0)
++#define HDA_DSP_SRAM_REG_ROM_ERROR	(HDA_DSP_MBOX_OFFSET + 0x4)
++#define HDA_DSP_SRAM_REG_FW_STATUS	(HDA_DSP_MBOX_OFFSET + 0x4)
++#define HDA_DSP_SRAM_REG_FW_TRACEP	(HDA_DSP_MBOX_OFFSET + 0x8)
++#define HDA_DSP_MBOX_UPLINK_OFFSET	0x81000
++
++/* ROM status (FSR) */
++#define FSR_STATE_MASK				0x00ffffff
++#define FSR_WAIT_STATE_MASK			0x0f000000
++#define FSR_MODULE_MASK				0x70000000
++#define FSR_HALTED					(1u << 31)
++#define FSR_TO_STATE_CODE(x)		((x) & FSR_STATE_MASK)
++#define FSR_TO_WAIT_STATE_CODE(x)	(((x) & FSR_WAIT_STATE_MASK) >> 24)
++#define FSR_TO_MODULE_CODE(x)		(((x) & FSR_MODULE_MASK) >> 28)
++#define FSR_STATE_INIT_DONE			0x1
++#define FSR_STATE_FW_ENTERED		0x5
++
++/* ROM error codes */
++#define HDA_DSP_ROM_CSE_ERROR				40
++#define HDA_DSP_ROM_CSE_WRONG_RESPONSE		41
++#define HDA_DSP_ROM_IMR_TO_SMALL			42
++#define HDA_DSP_ROM_BASE_FW_NOT_FOUND		43
++#define HDA_DSP_ROM_CSE_VALIDATION_FAILED	44
++#define HDA_DSP_ROM_IPC_FATAL_ERROR			45
++#define HDA_DSP_ROM_L2_CACHE_ERROR			46
++#define HDA_DSP_ROM_LOAD_OFFSET_TO_SMALL	47
++#define HDA_DSP_ROM_API_PTR_INVALID			50
++#define HDA_DSP_ROM_BASEFW_INCOMPAT			51
++
++#define HDA_DSP_ROM_IPC_CONTROL		0x01000000
++#define HDA_DSP_ROM_IPC_PURGE_FW	0x00004000
++
++/* SSP (cAVS 1.8+) */
++#define CNL_SSP_BASE_OFFSET			0x10000
++#define SSP_DEV_MEM_SIZE			0x1000
++#define SSP_SSC1_OFFSET				0x4
++#define SSP_SET_SCLK_CONSUMER		(1 << 25)
++#define SSP_SET_SFRM_CONSUMER		(1 << 24)
++#define SSP_SET_CBP_CFP				(SSP_SET_SCLK_CONSUMER \
++	| SSP_SET_SFRM_CONSUMER)
++#define ICL_SSP_COUNT				6
++
++/* timeouts (microseconds unless noted), as in hda.h */
++#define HDA_DSP_REG_POLL_INTERVAL_US	500
++#define HDA_DSP_RESET_TIMEOUT_US		50000
++#define HDA_DSP_PD_TIMEOUT_US			50000
++#define HDA_DSP_INIT_TIMEOUT_US			500000
++#define HDA_DSP_BASEFW_TIMEOUT_US		3000000
++#define HDA_DSP_CTRL_RESET_TIMEOUT_US	100000
++#define HDA_DSP_STREAM_RUN_TIMEOUT_US	300
++#define HDA_FW_BOOT_ATTEMPTS			3
++#define SOF_IPC_TIMEOUT_US				500000
++#define SOF_BOOT_TIMEOUT_US				2000000
++
++
++/* BDL entry */
++struct sof_bdl_entry {
++	uint32	addr_l;
++	uint32	addr_h;
++	uint32	size;
++	uint32	ioc;
++} __attribute__((packed));
++
++
++#endif	/* _SOF_REGS_H_ */
+diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp b/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp
+new file mode 100644
+index 0000000000..5faa7f0192
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp
+@@ -0,0 +1,538 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * Hard-coded IPC3 topology and PCM handling for one playback pipeline:
++ *
++ *   PCM0P (host, comp 0) -> BUF1.0 (2) -> PGA1.0 (1) -> BUF1.1 (3)
++ *     -> SSP1.OUT (dai, comp 4)       scheduled by PIPELINE.1 (comp 5)
++ *
++ * This replaces loading sof-jsl-max98360a*.tplg: the values are what Linux
++ * (sound/soc/sof/ipc3-topology.c, topology.c, ipc3-pcm.c, ipc3-control.c)
++ * sends for pipeline 1 of that topology, in the same order. Everything that
++ * is board or topology specific lives in the "topology table" section
++ * below; NOTES.md lists every message with its Linux origin.
++ */
++
++
++#include "driver.h"
++
++#include <stdio.h>
++
++
++//	#pragma mark - topology table (Dell Chromebook 3110, MAX98360A on SSP1)
++
++
++/* component ids in the order Linux creates them for this topology */
++enum {
++	kCompHost		= 0,	/* PCM0P */
++	kCompPga		= 1,	/* PGA1.0 */
++	kCompBufIn		= 2,	/* BUF1.0: host -> pga */
++	kCompBufOut		= 3,	/* BUF1.1: pga -> dai */
++	kCompDai		= 4,	/* SSP1.OUT */
++	kCompPipeline	= 5,	/* PIPELINE.1 */
++};
++
++static const uint32 kPipelineId		= 1;
++static const uint32 kPipelinePeriod	= 1000;	/* us */
++static const uint32 kPipelineMips	= 5000;
++static const uint32 kBufferSize		= 768;	/* 2 periods x 48 frames x 8 B */
++static const uint32 kBufferCaps		= 113;	/* SOF_MEM_CAPS_RAM|DMA|CACHE|HP */
++static const uint32 kSspIndex		= 1;
++static const uint32 kVolumeKcontrolIndex = 1;	/* tplg ctl hdr index */
++static const uint32 kVolumeMax		= 0x10000;	/* 0 dB in Q8.16 */
++
++/* SSP1 link config (jsl max98360a topology: SSP1-Codec, hw config 0) */
++static const uint32 kSspMclk		= 24000000;
++static const uint32 kSspBclk		= 2304000;	/* 48000 x 2 x 24 */
++static const uint32 kSspFsync		= 48000;
++static const uint32 kSspTdmSlots	= 2;
++static const uint32 kSspSlotWidth	= 24;
++static const uint32 kSspTxMask		= 0x3;
++static const uint32 kSspRxMask		= 0x3;
++static const uint32 kSspValidBits	= 24;
++
++/* component UUIDs (SOF_TKN_COMP_UUID, as stored in the topology) */
++static const uint8 kUuidHost[SOF_UUID_SIZE] = {
++	0x0c, 0x10, 0x9d, 0x8b, 0x78, 0x6d, 0x8f, 0x41,
++	0x90, 0xa3, 0xe0, 0xe8, 0x05, 0xd0, 0x85, 0x2b };
++static const uint8 kUuidDai[SOF_UUID_SIZE] = {
++	0x27, 0x0d, 0xb0, 0xc2, 0xbc, 0xff, 0x50, 0x41,
++	0xa5, 0x1a, 0x24, 0x5c, 0x79, 0xc5, 0xe5, 0x4b };
++static const uint8 kUuidVolume[SOF_UUID_SIZE] = {
++	0x7e, 0x67, 0x7e, 0xb7, 0xf4, 0x5f, 0x88, 0x41,
++	0xaf, 0x14, 0xfb, 0xa8, 0xbd, 0xbf, 0x86, 0x82 };
++
++/* Volume table: TLV min -64 dB, step 2 dB, 33 steps, in Q8.16 as
++   vol_compute_gain() in sof-utils.c computes it; index 0 is mute. */
++const uint32 kSofVolumeTable[33] = {
++	0x00000, 0x00034, 0x00041, 0x00052, 0x00067, 0x00082, 0x000a4, 0x000cf,
++	0x00104, 0x00148, 0x0019d, 0x00208, 0x0028f, 0x00338, 0x0040e, 0x0051b,
++	0x0066d, 0x00818, 0x00a30, 0x00cd4, 0x01026, 0x01455, 0x01998, 0x02039,
++	0x02891, 0x03313, 0x0404c, 0x050f3, 0x065e9, 0x0804c, 0x0a185, 0x0cb58,
++	0x10000,
++};
++
++
++static void
++init_comp(struct sof_ipc_comp* comp, uint32 size, uint32 id, uint32 type)
++{
++	comp->hdr.size = size;
++	comp->hdr.cmd = SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_NEW;
++	comp->id = id;
++	comp->type = type;
++	comp->pipeline_id = kPipelineId;
++	comp->core = 0;
++}
++
++
++static status_t
++send_pipe_new(sof_device* dev)
++{
++	struct sof_ipc_pipe_new pipe;
++	memset(&pipe, 0, sizeof(pipe));
++	pipe.hdr.size = sizeof(pipe);
++	pipe.hdr.cmd = SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_NEW;
++	pipe.comp_id = kCompPipeline;
++	pipe.pipeline_id = kPipelineId;
++	pipe.sched_id = kCompDai;		/* SOF_TKN_SCHED_... "sched_comp" SSP1.OUT */
++	pipe.core = 0;
++	pipe.period = kPipelinePeriod;
++	pipe.priority = 0;
++	pipe.period_mips = kPipelineMips;
++	pipe.frames_per_sched = 0;
++	pipe.xrun_limit_usecs = 0;
++	pipe.time_domain = SOF_TIME_DOMAIN_TIMER;
++	return sof_ipc_tx(dev, &pipe, sizeof(pipe), NULL, 0, "PIPELINE.1");
++}
++
++
++static status_t
++send_dai_comp(sof_device* dev)
++{
++	struct sof_ipc_comp_dai_ext msg;
++	memset(&msg, 0, sizeof(msg));
++	struct sof_ipc_comp_dai& dai = msg.dai;
++	init_comp(&dai.comp, sizeof(msg), kCompDai, SOF_COMP_DAI);
++	dai.comp.ext_data_length = SOF_UUID_SIZE;
++	dai.config.hdr.size = sizeof(dai.config);
++	dai.config.periods_sink = 0;
++	dai.config.periods_source = 2;
++	dai.config.frame_fmt = SOF_IPC_FRAME_S24_4LE;
++	dai.direction = SOF_IPC_STREAM_PLAYBACK;
++	dai.dai_index = kSspIndex;
++	dai.type = SOF_DAI_INTEL_SSP;
++	memcpy(msg.uuid, kUuidDai, SOF_UUID_SIZE);
++	return sof_ipc_tx(dev, &msg, sizeof(msg), NULL, 0, "SSP1.OUT");
++}
++
++
++static status_t
++send_dai_config(sof_device* dev)
++{
++	struct sof_ipc_dai_config config;
++	memset(&config, 0, sizeof(config));
++	config.hdr.size = sizeof(config);
++	config.hdr.cmd = SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG;
++	config.type = SOF_DAI_INTEL_SSP;
++	config.dai_index = kSspIndex;
++	// the codec does not provide clocks (bclk/fsync "codec_consumer"):
++	// SSP is clock and frame provider
++	config.format = SOF_DAI_FMT_I2S | SOF_DAI_FMT_NB_NF | SOF_DAI_FMT_CBC_CFC;
++	config.flags = SOF_DAI_CONFIG_FLAGS_HW_PARAMS;
++
++	struct sof_ipc_dai_ssp_params& ssp = config.ssp;
++	ssp.mclk_id = 0;
++	ssp.mclk_rate = kSspMclk;
++	ssp.fsync_rate = kSspFsync;
++	ssp.bclk_rate = kSspBclk;
++	ssp.tdm_slots = kSspTdmSlots;
++	ssp.rx_slots = kSspRxMask;
++	ssp.tx_slots = kSspTxMask;
++	ssp.sample_valid_bits = kSspValidBits;
++	ssp.tdm_slot_width = kSspSlotWidth;
++	ssp.mclk_direction = 1;
++	ssp.frame_pulse_width = 0;
++	ssp.tdm_per_slot_padding_flag = 0;
++	ssp.clks_control = 0;
++	ssp.quirks = 0;
++	ssp.bclk_delay = 0;
++	return sof_ipc_tx(dev, &config, sizeof(config), NULL, 0,
++		"DAI_CONFIG SSP1");
++}
++
++
++static status_t
++send_buffer(sof_device* dev, uint32 id, const char* name)
++{
++	struct sof_ipc_buffer buffer;
++	memset(&buffer, 0, sizeof(buffer));
++	buffer.comp.hdr.size = sizeof(buffer);
++	buffer.comp.hdr.cmd = SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_BUFFER_NEW;
++	buffer.comp.id = id;
++	buffer.comp.type = SOF_COMP_BUFFER;
++	buffer.comp.pipeline_id = kPipelineId;
++	buffer.comp.core = 0;
++	buffer.size = kBufferSize;
++	buffer.caps = kBufferCaps;
++	buffer.flags = 0;
++	return sof_ipc_tx(dev, &buffer, sizeof(buffer), NULL, 0, name);
++}
++
++
++static status_t
++send_pga(sof_device* dev)
++{
++	struct sof_ipc_comp_volume_ext msg;
++	memset(&msg, 0, sizeof(msg));
++	struct sof_ipc_comp_volume& vol = msg.volume;
++	init_comp(&vol.comp, sizeof(msg), kCompPga, SOF_COMP_VOLUME);
++	vol.comp.ext_data_length = SOF_UUID_SIZE;
++	vol.config.hdr.size = sizeof(vol.config);
++	vol.config.periods_sink = 2;
++	vol.config.periods_source = 2;
++	vol.config.frame_fmt = SOF_IPC_FRAME_S32_LE;
++	vol.channels = 2;
++	vol.min_value = 0;
++	vol.max_value = kVolumeMax;
++	vol.ramp = SOF_VOLUME_LINEAR_ZC;
++	vol.initial_ramp = 20;
++	memcpy(msg.uuid, kUuidVolume, SOF_UUID_SIZE);
++	return sof_ipc_tx(dev, &msg, sizeof(msg), NULL, 0, "PGA1.0");
++}
++
++
++static status_t
++send_host(sof_device* dev)
++{
++	struct sof_ipc_comp_host_ext msg;
++	memset(&msg, 0, sizeof(msg));
++	struct sof_ipc_comp_host& host = msg.host;
++	init_comp(&host.comp, sizeof(msg), kCompHost, SOF_COMP_HOST);
++	host.comp.ext_data_length = SOF_UUID_SIZE;
++	host.config.hdr.size = sizeof(host.config);
++	host.config.periods_sink = 2;
++	host.config.periods_source = 0;
++	host.config.frame_fmt = 0;		/* no token in the topology */
++	host.direction = SOF_IPC_STREAM_PLAYBACK;
++	host.no_irq = 0;
++	host.dmac_config = 0;
++	memcpy(msg.uuid, kUuidHost, SOF_UUID_SIZE);
++	return sof_ipc_tx(dev, &msg, sizeof(msg), NULL, 0, "PCM0P (host)");
++}
++
++
++static status_t
++send_connect(sof_device* dev, uint32 source, uint32 sink)
++{
++	struct sof_ipc_pipe_comp_connect connect;
++	memset(&connect, 0, sizeof(connect));
++	connect.hdr.size = sizeof(connect);
++	connect.hdr.cmd = SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_COMP_CONNECT;
++	connect.source_id = source;
++	connect.sink_id = sink;
++	char name[32];
++	snprintf(name, sizeof(name), "connect %" B_PRIu32 " -> %" B_PRIu32,
++		source, sink);
++	return sof_ipc_tx(dev, &connect, sizeof(connect), NULL, 0, name);
++}
++
++
++static status_t
++send_pipe_complete(sof_device* dev)
++{
++	struct sof_ipc_pipe_ready ready;
++	memset(&ready, 0, sizeof(ready));
++	ready.hdr.size = sizeof(ready);
++	ready.hdr.cmd = SOF_IPC_GLB_TPLG_MSG | SOF_IPC_TPLG_PIPE_COMPLETE;
++	ready.comp_id = kCompPipeline;
++	return sof_ipc_tx(dev, &ready, sizeof(ready), NULL, 0, "PIPE_COMPLETE");
++}
++
++
++//!	sof_ipc3_set_get_kcontrol_data() for the PGA volume
++status_t
++sof_topology_set_volume(sof_device* dev)
++{
++	struct sof_ipc_ctrl_data_stereo msg;
++	memset(&msg, 0, sizeof(msg));
++	msg.data.rhdr.hdr.size = sizeof(msg);
++	msg.data.rhdr.hdr.cmd = SOF_IPC_GLB_COMP_MSG | SOF_IPC_COMP_SET_VALUE;
++	msg.data.comp_id = kCompPga;
++	msg.data.type = SOF_CTRL_TYPE_VALUE_CHAN_SET;
++	msg.data.cmd = SOF_CTRL_CMD_VOLUME;
++	msg.data.index = kVolumeKcontrolIndex;
++	msg.data.num_elems = 2;
++	for (uint32 i = 0; i < 2; i++) {
++		uint32 index = min_c(dev->volume_db_index[i],
++			(uint32)B_COUNT_OF(kSofVolumeTable) - 1);
++		msg.chanv[i].channel = i;
++		msg.chanv[i].value = dev->mute ? 0 : kSofVolumeTable[index];
++	}
++	return sof_ipc_tx(dev, &msg, sizeof(msg), NULL, 0, "PGA volume");
++}
++
++
++/*!	Creates pipeline 1 in the order sof_set_up_pipelines()/
++	sof_widget_list_setup() use for this topology. Linux keeps widgets and
++	routes in lists it prepends to, so they are set up in reverse load
++	order. Firmware with ABI >= 3.19 wants the scheduler (pipeline) widget
++	first; older ones get it after the components and routes.
++*/
++status_t
++sof_topology_setup(sof_device* dev)
++{
++	bool pipelineFirst = dev->fw_abi >= SOF_ABI_VER(3, 19, 0);
++	status_t status = B_OK;
++
++	TRACE("topology: setting up pipeline %" B_PRIu32 " (scheduler %s)\n",
++		kPipelineId, pipelineFirst ? "first" : "last");
++
++	dev->volume_db_index[0] = dev->volume_db_index[1]
++		= B_COUNT_OF(kSofVolumeTable) - 1;
++	dev->mute = false;
++
++	if (pipelineFirst && status == B_OK)
++		status = send_pipe_new(dev);
++	if (status == B_OK)
++		status = send_dai_comp(dev);
++	if (status == B_OK)
++		status = send_dai_config(dev);
++	if (status == B_OK)
++		status = send_buffer(dev, kCompBufOut, "BUF1.1");
++	if (status == B_OK)
++		status = send_buffer(dev, kCompBufIn, "BUF1.0");
++	if (status == B_OK)
++		status = send_pga(dev);
++	if (status == B_OK)
++		status = sof_topology_set_volume(dev);
++	if (status == B_OK)
++		status = send_host(dev);
++	if (status == B_OK)
++		status = send_connect(dev, kCompBufOut, kCompDai);
++	if (status == B_OK)
++		status = send_connect(dev, kCompPga, kCompBufOut);
++	if (status == B_OK)
++		status = send_connect(dev, kCompBufIn, kCompPga);
++	if (status == B_OK)
++		status = send_connect(dev, kCompHost, kCompBufIn);
++	if (!pipelineFirst && status == B_OK)
++		status = send_pipe_new(dev);
++	if (status == B_OK)
++		status = send_pipe_complete(dev);
++
++	if (status != B_OK) {
++		ERROR("topology setup failed: %s\n", strerror(status));
++		return status;
++	}
++	dev->topology_ready = true;
++	TRACE("topology: pipeline %" B_PRIu32 " complete\n", kPipelineId);
++	return B_OK;
++}
++
++
++//	#pragma mark - PCM (hda-pcm.c, ipc3-pcm.c, pcm.c)
++
++
++static status_t
++send_stream_msg(sof_device* dev, uint32 cmd, const char* what)
++{
++	struct sof_ipc_stream stream;
++	memset(&stream, 0, sizeof(stream));
++	stream.hdr.size = sizeof(stream);
++	stream.hdr.cmd = SOF_IPC_GLB_STREAM_MSG | cmd;
++	stream.comp_id = kCompHost;
++	return sof_ipc_tx(dev, &stream, sizeof(stream), NULL, 0, what);
++}
++
++
++/*!	snd_sof_create_page_table(): 20-bit page frame numbers packed 2.5 bytes
++	each.
++*/
++static void
++create_page_table(uint8* table, phys_addr_t buffer, uint32 pages)
++{
++	for (uint32 i = 0; i < pages; i++) {
++		uint32 pfn = (uint32)((buffer >> 12) + i);
++		uint32 idx = (5 * i) >> 1;
++		uint8* pg = table + idx;
++		uint32 value;
++		if ((i & 1) != 0) {
++			memcpy(&value, pg, 4);
++			value = (value & 0xf) | (pfn << 4);
++		} else
++			value = pfn;
++		memcpy(pg, &value, 4);
++	}
++}
++
++
++/*!	Allocates the playback buffers and the host stream, programs the HDA
++	stream (sof_pcm_hw_params -> hda_dsp_pcm_hw_params) and sends
++	STREAM_PCM_PARAMS (sof_ipc3_pcm_hw_params).
++*/
++status_t
++sof_pcm_open(sof_device* dev)
++{
++	if (!dev->topology_ready)
++		return B_NO_INIT;
++	if (dev->pcm_params_sent)
++		return B_OK;
++
++	uint32 frameSize = dev->play_channels * dev->play_sample_size;
++	uint32 bufferBytes = dev->play_buffer_frames * frameSize;
++	uint32 totalBytes = bufferBytes * dev->play_num_buffers;
++	dev->play_buffer_size = bufferBytes;
++
++	void* virt;
++	if (dev->play_area < 0) {
++		// below 4 GiB: the page table only holds 20-bit page numbers
++		dev->play_area = sof_alloc_dma(dev, "sof playback buffer",
++			totalBytes, &virt, &dev->play_phys, true, true);
++		if (dev->play_area < 0)
++			return dev->play_area;
++		for (uint32 i = 0; i < dev->play_num_buffers; i++)
++			dev->play_buffers[i] = (uint8*)virt + i * bufferBytes;
++	}
++	if (dev->page_table_area < 0) {
++		dev->page_table_area = sof_alloc_dma(dev, "sof page table",
++			B_PAGE_SIZE, &virt, &dev->page_table_phys, true);
++		if (dev->page_table_area < 0)
++			return dev->page_table_area;
++		dev->page_table = (uint8*)virt;
++	}
++
++	uint32 pages = (totalBytes + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
++	memset(dev->page_table, 0, B_PAGE_SIZE);
++	create_page_table(dev->page_table, dev->play_phys, pages);
++
++	// a playback stream other than the code loader's (tag 1)
++	dev->play_stream = sof_stream_get(dev, true, 1);
++	if (dev->play_stream == NULL)
++		return B_BUSY;
++
++	// 48 kHz (base 48k, mult 1, div 1), 32 bit, 2 channels
++	uint16 format = SDnFMT_BASE(0) | SDnFMT_MULT(1) | SDnFMT_DIV(1)
++		| SDnFMT_BITS(4) | SDnFMT_CHAN(dev->play_channels - 1);
++	status_t status = sof_stream_hw_params(dev, dev->play_stream,
++		dev->play_phys, totalBytes, bufferBytes, format, true);
++	if (status != B_OK) {
++		sof_stream_cleanup(dev, dev->play_stream);
++		dev->play_stream = NULL;
++		return status;
++	}
++	sof_stream_spib_config(dev, dev->play_stream, false, 0);
++
++	struct sof_ipc_pcm_params pcm;
++	memset(&pcm, 0, sizeof(pcm));
++	pcm.hdr.size = sizeof(pcm);
++	pcm.hdr.cmd = SOF_IPC_GLB_STREAM_MSG | SOF_IPC_STREAM_PCM_PARAMS;
++	pcm.comp_id = kCompHost;
++	pcm.params.hdr.size = sizeof(pcm.params);
++	pcm.params.buffer.phy_addr = (uint32)dev->page_table_phys;
++	pcm.params.buffer.pages = pages;
++	pcm.params.buffer.size = totalBytes;
++	pcm.params.direction = SOF_IPC_STREAM_PLAYBACK;
++	pcm.params.sample_valid_bytes = 4;
++	pcm.params.sample_container_bytes = 4;
++	pcm.params.buffer_fmt = SOF_IPC_BUFFER_INTERLEAVED;
++	pcm.params.rate = 48000;
++	pcm.params.channels = dev->play_channels;
++	pcm.params.host_period_bytes = bufferBytes;
++	pcm.params.frame_fmt = SOF_IPC_FRAME_S32_LE;
++	pcm.params.stream_tag = dev->play_stream->tag;
++	pcm.params.no_stream_position = 1;
++
++	struct sof_ipc_pcm_params_reply reply;
++	memset(&reply, 0, sizeof(reply));
++	status = sof_ipc_tx(dev, &pcm, sizeof(pcm), &reply, sizeof(reply),
++		"PCM_PARAMS");
++	if (status != B_OK) {
++		sof_stream_cleanup(dev, dev->play_stream);
++		dev->play_stream = NULL;
++		return status;
++	}
++	TRACE("PCM_PARAMS: stream tag %" B_PRIu32 ", %" B_PRIu32 " pages at 0x%"
++		B_PRIxPHYSADDR ", %" B_PRIu32 " bytes, period %" B_PRIu32 " bytes, "
++		"posn_offset 0x%" B_PRIx32 "\n", dev->play_stream->tag, pages,
++		dev->play_phys, totalBytes, bufferBytes, reply.posn_offset);
++	dev->pcm_params_sent = true;
++	return B_OK;
++}
++
++
++/*!	IPC3 start order (sof_pcm_trigger with ipc_first false on START): host
++	DMA first, then STREAM_TRIG_START; the amp goes on last.
++*/
++status_t
++sof_pcm_start(sof_device* dev)
++{
++	status_t status = sof_pcm_open(dev);
++	if (status != B_OK)
++		return status;
++	if (dev->pcm_running)
++		return B_OK;
++
++	dev->last_link_frame_position = 0;
++	dev->frames_count = 0;
++	dev->buffer_cycle = 0;
++	dev->real_time = system_time();
++
++	status = sof_stream_trigger(dev, dev->play_stream, true);
++	if (status != B_OK)
++		return status;
++	status = send_stream_msg(dev, SOF_IPC_STREAM_TRIG_START, "TRIGGER_START");
++	if (status != B_OK) {
++		sof_stream_trigger(dev, dev->play_stream, false);
++		return status;
++	}
++	dev->pcm_running = true;
++	sof_speaker_amp_enable(dev, true);
++	return B_OK;
++}
++
++
++//!	STOP: amp off, STREAM_TRIG_STOP first, then the host DMA.
++status_t
++sof_pcm_stop(sof_device* dev)
++{
++	sof_speaker_amp_enable(dev, false);
++	if (!dev->pcm_running)
++		return B_OK;
++	dev->pcm_running = false;
++
++	status_t status = send_stream_msg(dev, SOF_IPC_STREAM_TRIG_STOP,
++		"TRIGGER_STOP");
++	if (dev->play_stream != NULL)
++		sof_stream_trigger(dev, dev->play_stream, false);
++	return status;
++}
++
++
++//!	sof_pcm_hw_free(): stop, PCM_FREE, release the stream and buffers.
++void
++sof_pcm_close(sof_device* dev)
++{
++	sof_pcm_stop(dev);
++
++	if (dev->pcm_params_sent) {
++		send_stream_msg(dev, SOF_IPC_STREAM_PCM_FREE, "PCM_FREE");
++		dev->pcm_params_sent = false;
++	}
++	if (dev->play_stream != NULL) {
++		if (dev->bar0 != NULL)
++			sof_stream_cleanup(dev, dev->play_stream);
++		else
++			sof_stream_put(dev, dev->play_stream);
++		dev->play_stream = NULL;
++	}
++	if (dev->play_area >= 0)
++		delete_area(dev->play_area);
++	dev->play_area = B_ERROR;
++	for (uint32 i = 0; i < SOF_MAX_PLAY_BUFFERS; i++)
++		dev->play_buffers[i] = NULL;
++	if (dev->page_table_area >= 0)
++		delete_area(dev->page_table_area);
++	dev->page_table_area = B_ERROR;
++	dev->page_table = NULL;
++}
+-- 
+2.34.1
+
