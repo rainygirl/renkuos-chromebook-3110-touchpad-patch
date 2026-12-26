@@ -1,40 +1,70 @@
-From 07ac2ca63ac1f8b6e6fa6b4d76ce3790341083ba Mon Sep 17 00:00:00 2001
+From 197660a04857e33cb614786b966dd97bf05135ea Mon Sep 17 00:00:00 2001
 From: rainygirl <rainygirl@gmail.com>
-Date: Sat, 26 Dec 2026 17:23:29 +0900
-Subject: [PATCH] sof: release the DAI on every pcm stop, not just on full
- teardown
+Date: Sat, 26 Dec 2026 18:39:08 +0900
+Subject: [PATCH] sof: release the DAI on every pcm stop so the speaker works
+ after a mixer reconnect
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-Patch 0008 added DAI_CONFIG(HW_FREE) to sof_pcm_close(), which Linux's
-sof_ipc3_dai_hw_free() pairs with PCM_FREE. That fixes the hw_free
-path, but media_server does not actually call sof_pcm_close() on a
-mixer-switch: it issues B_MULTI_BUFFER_FORCE_STOP (and sometimes
-close(2)), both of which only reach sof_pcm_stop() — TRIGGER_STOP
-alone. The SSP1 DAI therefore stays bound to the just-stopped stream,
-and the next TRIGGER_START returns -16 (EBUSY) then -22 (EINVAL)
-forever, exactly the failure that patch 0008 set out to prevent.
+Switching the default audio output (for example when renku-usbdac
+moves playback to a USB DAC and back to the internal speaker) tears
+down and rebuilds the mixer -> SOF connection. Our 0005 SOF driver
+left SSP1 bound to the just-stopped stream, and the next
+STREAM_TRIG_START failed first with -16 (EBUSY) and then permanently
+with -22 (EINVAL): the built-in speaker went silent until reboot.
 
-Route the stop path through sof_pcm_close() so B_MULTI_BUFFER_FORCE_STOP
-and device-close actually tear SSP1 down (sof_playback_stop ->
-sof_pcm_close). To let the next start come back cleanly, re-send
-DAI_CONFIG(HW_PARAMS) from sof_pcm_open() when the DAI is no longer
-configured — Linux pairs the two IPCs in hw_params for the same reason.
-Track the DAI state in a new dai_configured flag set/cleared inside
-send_dai_config() / send_dai_config_free().
+Linux (sound/soc/sof/ipc3-dai.c:sof_ipc3_dai_hw_free) pairs PCM_FREE
+with DAI_CONFIG(HW_FREE) in the hw_free callback for this reason.
+Mirror that, but on the path media_server actually takes:
 
-Observed on Jasper Lake + sof-jsl.ri 2.2.0: audio playing on the
-internal speaker, then renku-usbdac routes default output to a USB
-DAC and the DAC is unplugged. Before: the mixer is reconnected to
-the internal node but every TRIGGER_START is rejected (-16 / -22);
-no sound until reboot. After: TRIGGER_START succeeds and the speaker
-plays again.
+  * add send_dai_config_free() and a shared build_dai_config() helper
+    that fills in the full SSP body — the firmware returns -22 for
+    HW_FREE with an empty body.
+
+  * send DAI HW_FREE **before** PCM_FREE: the firmware wants SSP1
+    released from PREPARED (post-TRIGGER_STOP) state; running
+    PCM_FREE first transitions the pipeline and HW_FREE is then
+    rejected.
+
+  * split the old sof_pcm_close() in two: sof_pcm_hw_free() tears
+    down the DSP-side state (TRIGGER_STOP, PCM_FREE, DAI HW_FREE,
+    release the HDA stream slot) but keeps the playback DMA area
+    and page-table area, because those are cloned into
+    media_addon_server via B_MULTI_GET_BUFFERS and deleting them
+    while they are still mapped there crashes the add-on.
+    sof_pcm_close() is now sof_pcm_hw_free() plus delete_area() for
+    the final driver-unload path.
+
+  * route sof_playback_stop() (B_MULTI_BUFFER_FORCE_STOP + sof_close)
+    through sof_pcm_hw_free() so the stop path media_server uses on
+    a mixer switch actually releases SSP1 — the earlier attempt put
+    the HW_FREE only in sof_pcm_close(), which media_server does
+    not reach.
+
+  * re-bind the DAI on the next sof_pcm_open() via a new
+    dai_configured flag — Linux pairs HW_PARAMS and HW_FREE in
+    hw_params / hw_free for the same reason. send_dai_config() and
+    send_dai_config_free() keep the flag in sync.
+
+  * drop the pcm_params_sent == false short-circuit in
+    buffer_exchange(). It was a safety net against calling it before
+    the first sof_pcm_open(), but now that sof_pcm_hw_free() clears
+    the flag on every stop, the bail-out silently blocks the next
+    restart from ever reaching the DSP. sof_pcm_start() calls
+    sof_pcm_open() itself, which reconfigures the DAI and resends
+    PCM_PARAMS.
+
+Observed on Jasper Lake + sof-jsl.ri 2.2.0: playing on the internal
+speaker, renku-usbdac moves default output to a USB DAC and the DAC
+is unplugged. Before: the mixer reconnects to the internal node but
+every TRIGGER_START is rejected (-16 / -22); no sound until reboot.
+After: TRIGGER_START succeeds and the speaker plays again.
 ---
- src/add-ons/kernel/drivers/audio/sof/driver.h |   2 +
- .../kernel/drivers/audio/sof/sof_multi.cpp    |  30 ++++-
- .../kernel/drivers/audio/sof/sof_topology.cpp | 121 ++++++++++++------
- 3 files changed, 109 insertions(+), 44 deletions(-)
+ src/add-ons/kernel/drivers/audio/sof/driver.h |  2 +
+ .../kernel/drivers/audio/sof/sof_multi.cpp    | 30 +++++--
+ .../kernel/drivers/audio/sof/sof_topology.cpp | 89 +++++++++++++++++--
+ 3 files changed, 109 insertions(+), 12 deletions(-)
 
 diff --git a/src/add-ons/kernel/drivers/audio/sof/driver.h b/src/add-ons/kernel/drivers/audio/sof/driver.h
 index 2ae9d86f8e..09c8260a35 100644
@@ -106,37 +136,13 @@ index e575b4348f..0c60830784 100644
  	if (dev->buffer_ready_sem >= 0)
  		release_sem_etc(dev->buffer_ready_sem, 1, 0);
 diff --git a/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp b/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp
-index 71d41a9fa6..7597c687cb 100644
+index 5faa7f0192..7597c687cb 100644
 --- a/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp
 +++ b/src/add-ons/kernel/drivers/audio/sof/sof_topology.cpp
-@@ -127,34 +127,15 @@ send_dai_comp(sof_device* dev)
+@@ -127,10 +127,15 @@ send_dai_comp(sof_device* dev)
  }
  
  
--/*!	Linux sof_ipc3_dai_hw_free() in sound/soc/sof/ipc3-dai.c sends
--	DAI_CONFIG with the HW_FREE flag after PCM_FREE to release the DAI
--	(SSP1). Without it the DSP keeps the DAI bound to the previous
--	stream, and the next PCM_PARAMS / TRIGGER_START returns first
--	-16 (EBUSY) and thereafter -22 (EINVAL) forever — i.e. the speaker
--	never comes back after the mixer disconnects us once (observed on
--	Jasper Lake + sof-jsl.ri 2.2.0 after renku-usbdac switched the
--	default output to a USB DAC and back).
--*/
--static status_t
--send_dai_config_free(sof_device* dev)
--{
--	struct sof_ipc_dai_config config;
--	memset(&config, 0, sizeof(config));
--	config.hdr.size = sizeof(config);
--	config.hdr.cmd = SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG;
--	config.type = SOF_DAI_INTEL_SSP;
--	config.dai_index = kSspIndex;
--	config.flags = SOF_DAI_CONFIG_FLAGS_HW_FREE;
--	return sof_ipc_tx(dev, &config, sizeof(config), NULL, 0,
--		"DAI_CONFIG SSP1 (HW_FREE)");
--}
--
--
 -static status_t
 -send_dai_config(sof_device* dev)
 +//!	Build a DAI_CONFIG message populated with SSP1's full timing/format,
@@ -152,7 +158,7 @@ index 71d41a9fa6..7597c687cb 100644
  	memset(&config, 0, sizeof(config));
  	config.hdr.size = sizeof(config);
  	config.hdr.cmd = SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG;
-@@ -163,7 +144,7 @@ send_dai_config(sof_device* dev)
+@@ -139,7 +144,7 @@ send_dai_config(sof_device* dev)
  	// the codec does not provide clocks (bclk/fsync "codec_consumer"):
  	// SSP is clock and frame provider
  	config.format = SOF_DAI_FMT_I2S | SOF_DAI_FMT_NB_NF | SOF_DAI_FMT_CBC_CFC;
@@ -161,7 +167,7 @@ index 71d41a9fa6..7597c687cb 100644
  
  	struct sof_ipc_dai_ssp_params& ssp = config.ssp;
  	ssp.mclk_id = 0;
-@@ -181,8 +162,41 @@ send_dai_config(sof_device* dev)
+@@ -157,8 +162,41 @@ send_dai_config(sof_device* dev)
  	ssp.clks_control = 0;
  	ssp.quirks = 0;
  	ssp.bclk_delay = 0;
@@ -204,7 +210,7 @@ index 71d41a9fa6..7597c687cb 100644
  }
  
  
-@@ -400,6 +414,17 @@ sof_pcm_open(sof_device* dev)
+@@ -376,6 +414,17 @@ sof_pcm_open(sof_device* dev)
  {
  	if (!dev->topology_ready)
  		return B_NO_INIT;
@@ -222,12 +228,11 @@ index 71d41a9fa6..7597c687cb 100644
  	if (dev->pcm_params_sent)
  		return B_OK;
  
-@@ -533,22 +558,29 @@ sof_pcm_stop(sof_device* dev)
+@@ -509,12 +558,27 @@ sof_pcm_stop(sof_device* dev)
  }
  
  
--//!	sof_pcm_hw_free(): stop, PCM_FREE, DAI HW_FREE, release the stream
--//	and buffers.
+-//!	sof_pcm_hw_free(): stop, PCM_FREE, release the stream and buffers.
 +//!	Tear down the DSP-side state (stop, PCM_FREE, DAI HW_FREE, release
 +//	the HDA stream slot) but KEEP the playback DMA area and page-table
 +//	area intact. Those areas are cloned into media_addon_server's
@@ -252,17 +257,8 @@ index 71d41a9fa6..7597c687cb 100644
 +		send_dai_config_free(dev);
  	if (dev->pcm_params_sent) {
  		send_stream_msg(dev, SOF_IPC_STREAM_PCM_FREE, "PCM_FREE");
--		// Linux pairs PCM_FREE with DAI_CONFIG(HW_FREE); skipping it
--		// leaves SSP1 bound to the just-freed stream and the next
--		// start fails (see send_dai_config_free). Only meaningful
--		// if the DSP is still responsive — check hw_ready so we do
--		// not spam the IPC mailbox during shutdown.
--		if (dev->hw_ready)
--			send_dai_config_free(dev);
  		dev->pcm_params_sent = false;
- 	}
- 	if (dev->play_stream != NULL) {
-@@ -558,6 +590,17 @@ sof_pcm_close(sof_device* dev)
+@@ -526,6 +590,17 @@ sof_pcm_close(sof_device* dev)
  			sof_stream_put(dev, dev->play_stream);
  		dev->play_stream = NULL;
  	}
