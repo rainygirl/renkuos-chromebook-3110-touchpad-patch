@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Sat, 26 Dec 2026 17:09:22 +0900
+Subject: [PATCH] movement_maker: emit sub-pixel steps when the pad width is
+ known
+
+The scaled path truncated xDelta/yDelta to a whole pointer unit per
+packet, so a mouse speed that is not a whole multiplier produced a
+quantised cursor. At 2.5x, a 1-unit step turned into 2.5 and the
+input server floored to 2 or 3 depending on what it had left over from
+the previous packet; the pointer walked in 2/3 px zig-zag even though
+_GetScaledMovement() had sub-pixel precision to spare.
+
+Have _GetScaledMovement() leave xDelta/yDelta as the fractional step
+for the current packet (hysteresis-filtered finger delta divided by
+kTranslation, no truncation). mouse_movement.xdelta stays integer for
+backward compatibility, but MouseDevice::_ComputeAcceleration() now
+takes the delta as a float, so the touchpad can feed its fractional
+value in and let the mouse speed and acceleration scale it before the
+final rounding. The old per-packet residue in fDeltaSumX/Y moves to
+historyDeltaX/Y, which already accumulates the rounding leftover
+across packets. _GetRawMovement() keeps its own accumulator and is
+unchanged.
+
+Also gate the B_MOUSE_MOVED emission on the post-acceleration deltaX/
+deltaY rather than the pre-scaled mouse_movement, so a packet whose
+fractional alone does not yet round up to a pixel is kept for the
+next one instead of being dropped.
+
+Assisted-by: Claude Opus 4.7
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ .../devices/mouse/MouseInputDevice.cpp             | 26 +++++++++++++++-------
+ .../input_server/devices/mouse/movement_maker.cpp  | 23 ++++++-------------
+ 2 files changed, 25 insertions(+), 24 deletions(-)
+diff --git a/src/add-ons/input_server/devices/mouse/MouseInputDevice.cpp b/src/add-ons/input_server/devices/mouse/MouseInputDevice.cpp
+index 405f3e6807..a748925259 100644
+--- a/src/add-ons/input_server/devices/mouse/MouseInputDevice.cpp
++++ b/src/add-ons/input_server/devices/mouse/MouseInputDevice.cpp
+@@ -96,7 +96,7 @@ private:
+ 									uint64 when, uint32 buttons,
+ 									int32 deltaX, int32 deltaY) const;
+ 			void				_ComputeAcceleration(
+-									const mouse_movement& movements,
++									float xdelta, float ydelta,
+ 									int32& deltaX, int32& deltaY,
+ 									float& historyDeltaX,
+ 									float& historyDeltaY) const;
+@@ -395,6 +395,7 @@ MouseDevice::_ControlThread()
+ 
+ 	while (fActive) {
+ 		mouse_movement movements;
++		bool fromMovementMaker = false;
+ 
+ #if USE_REGULAR_INTERVAL
+ 		snooze_until(nextTransferTime, B_SYSTEM_TIMEBASE);
+@@ -431,8 +432,10 @@ MouseDevice::_ControlThread()
+ 			if (read.event == MS_READ_TOUCHPAD) {
+ 				status = fTouchpadMovementMaker.EventToMovement(&read.u.touchpad,
+ 					&movements, touchpadEventTimeout);
+-				if (status == B_OK)
++				if (status == B_OK) {
+ 					lastTouchpadMovement = read.u.touchpad;
++					fromMovementMaker = true;
++				}
+ 			} else if (read.event == MS_READ) {
+ 				movements = read.u.mouse;
+ 				touchpadEventTimeout = -1;
+@@ -502,8 +505,15 @@ MouseDevice::_ControlThread()
+ 
+ 		uint32 remappedButtons = _RemapButtons(movements.buttons);
+ 		int32 deltaX, deltaY;
+-		_ComputeAcceleration(movements, deltaX, deltaY, historyDeltaX,
+-			historyDeltaY);
++		// For a touchpad, the maker holds the fractional step for the current
++		// packet; using it keeps sub-pixel motion when the mouse speed is not
++		// a whole multiplier.
++		float xDeltaFloat = fromMovementMaker
++			? fTouchpadMovementMaker.xDelta : (float)movements.xdelta;
++		float yDeltaFloat = fromMovementMaker
++			? fTouchpadMovementMaker.yDelta : (float)movements.ydelta;
++		_ComputeAcceleration(xDeltaFloat, yDeltaFloat, deltaX, deltaY,
++			historyDeltaX, historyDeltaY);
+ 
+ 		LOG_EVENT("%s: buttons: 0x%" B_PRIx32 ", x: %" B_PRId32 ", y: %" B_PRId32
+ 			", clicks:%" B_PRId32 ", wheel_x:%" B_PRId32 ", wheel_y:%" B_PRId32 "\n",
+@@ -532,7 +542,7 @@ MouseDevice::_ControlThread()
+ 			}
+ 		}
+ 
+-		if (!suppressMotion && (movements.xdelta != 0 || movements.ydelta != 0)) {
++		if (!suppressMotion && (deltaX != 0 || deltaY != 0)) {
+ 			BMessage* message = _BuildMouseMessage(B_MOUSE_MOVED,
+ 				movements.timestamp, remappedButtons, deltaX, deltaY);
+ 			if (message != NULL)
+@@ -696,14 +706,14 @@ MouseDevice::_BuildMouseMessage(uint32 what, uint64 when, uint32 buttons,
+ 
+ 
+ void
+-MouseDevice::_ComputeAcceleration(const mouse_movement& movements,
++MouseDevice::_ComputeAcceleration(float xdelta, float ydelta,
+ 	int32& _deltaX, int32& _deltaY, float& historyDeltaX,
+ 	float& historyDeltaY) const
+ {
+ 	// basic mouse speed
+-	float deltaX = (float)movements.xdelta * fSettings.accel.speed / 65536.0
++	float deltaX = xdelta * fSettings.accel.speed / 65536.0
+ 		+ historyDeltaX;
+-	float deltaY = (float)movements.ydelta * fSettings.accel.speed / 65536.0
++	float deltaY = ydelta * fSettings.accel.speed / 65536.0
+ 		+ historyDeltaY;
+ 
+ 	// acceleration
+diff --git a/src/add-ons/input_server/devices/mouse/movement_maker.cpp b/src/add-ons/input_server/devices/mouse/movement_maker.cpp
+index 6c282fc340..dac905a5ea 100644
+--- a/src/add-ons/input_server/devices/mouse/movement_maker.cpp
++++ b/src/add-ons/input_server/devices/mouse/movement_maker.cpp
+@@ -390,13 +390,11 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
+ 
+ /*!	_GetRawMovement() for a pad with a known physical size: the movement is
+ 	that of the finger in Synaptics units, less kHysteresis, divided by
+-	kTranslation. What is left of a pointer unit is kept for the next report,
+-	as _GetRawMovement() does, but also when the finger did not move on that
+-	axis in this one: a pad that reports often moves one axis of a shallow
+-	diagonal only in some reports, and _GetRawMovement() drops what that axis
+-	gathered in the others. Nor does it halve small movements or slow down
+-	large ones; the pointer moves by the same distance for a millimetre at any
+-	speed.
++	kTranslation. The caller sees a fractional step for the current packet
++	rather than a whole pointer unit, so the mouse speed can scale it before
++	the final rounding and the pointer does not jump by the speed factor at
++	every slow report. The pointer moves by the same distance for a millimetre
++	at any speed.
+ */
+ void
+ MovementMaker::_GetScaledMovement(uint32 posX, uint32 posY)
+@@ -410,23 +408,16 @@ MovementMaker::_GetScaledMovement(uint32 posX, uint32 posY)
+ 		fMovementMakerStarted = false;
+ 		fPositionX = x;
+ 		fPositionY = y;
+-		fDeltaSumX = 0;
+-		fDeltaSumY = 0;
+ 	}
+ 
+ 	x = follow(fPositionX, x);
+ 	y = follow(fPositionY, y);
+-	fDeltaSumX += x - fPositionX;
+-	fDeltaSumY += y - fPositionY;
++	xDelta = (x - fPositionX) / kTranslation;
++	yDelta = (y - fPositionY) / kTranslation;
+ 	fPositionX = x;
+ 	fPositionY = y;
+ 	fPreviousX = (uint32)x;
+ 	fPreviousY = (uint32)y;
+-
+-	xDelta = truncf(fDeltaSumX / kTranslation);
+-	yDelta = truncf(fDeltaSumY / kTranslation);
+-	fDeltaSumX -= xDelta * kTranslation;
+-	fDeltaSumY -= yDelta * kTranslation;
+ }
+ 
+ 
+-- 
+2.45.2
