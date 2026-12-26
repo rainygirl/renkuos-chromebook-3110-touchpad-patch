@@ -49,6 +49,7 @@ RenkuOS에 포함되기 전이라면 그때 터치패드와 스피커가 다시 
 | `0005` sof | 스피커가 오디오 DSP 뒤에 있는데 DSP 드라이버가 없었음("could not find the mixer") |
 | `0006` ps2, intel_extreme | 밝기 키 입력을 버렸고, GPU가 데스크톱용으로 분류돼 백라이트 조절을 제공하지 않았음 |
 | `0007` i2c_elan | 패드의 물리적 가로 길이를 알려주지 않아 movement_maker가 Synaptics 스케일로 떨어졌고, 축 비율이 틀어지며 커서가 뚝뚝 끊겨 움직였음 |
+| `0008` sof | 믹서가 재연결되면(예: `renku-usbdac`가 USB DAC으로 라우팅했다 돌아올 때) 스피커가 계속 조용해지는 문제. PCM_FREE 는 보냈지만 DAI(SSP1) 는 풀어주지 않아서 다음 `STREAM_TRIG_START` 가 -16(EBUSY) 후 영구적으로 -22(EINVAL) 로 거부됨 |
 
 3110에는 Elan 또는 Goodix 터치패드가 들어 있습니다. Elan(`ELAN0000`)은 실제 기기에서
 확인했습니다. Goodix(`GDIX0000`, 패치 `0002`)는 확인하지 못했습니다.
