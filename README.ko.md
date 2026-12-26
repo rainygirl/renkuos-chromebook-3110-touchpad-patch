@@ -50,6 +50,7 @@ RenkuOS에 포함되기 전이라면 그때 터치패드와 스피커가 다시 
 | `0006` ps2, intel_extreme | 밝기 키 입력을 버렸고, GPU가 데스크톱용으로 분류돼 백라이트 조절을 제공하지 않았음 |
 | `0007` i2c_elan | 패드의 물리적 가로 길이를 알려주지 않아 movement_maker가 Synaptics 스케일로 떨어졌고, 축 비율이 틀어지며 커서가 뚝뚝 끊겨 움직였음 |
 | `0008` sof | 믹서가 재연결되면(예: `renku-usbdac`가 USB DAC으로 라우팅했다 돌아올 때) 스피커가 계속 조용해지는 문제. PCM_FREE 는 보냈지만 DAI(SSP1) 는 풀어주지 않아서 다음 `STREAM_TRIG_START` 가 -16(EBUSY) 후 영구적으로 -22(EINVAL) 로 거부됨 |
+| `0010` sof | 0008의 HW_FREE 는 `sof_pcm_close()` 경로에서만 발화했는데, `media_server` 는 믹서 전환 때 다른 경로를 탐 — `B_MULTI_BUFFER_FORCE_STOP` 은 `sof_pcm_stop()`(TRIGGER_STOP 만) 까지만 도달해서 SSP1 이 묶인 채로 남음. stop 을 새로운 `sof_pcm_hw_free()` 로 돌려 PCM_FREE 전에 DAI_CONFIG(HW_FREE) 를 보내고(펌웨어는 ACTIVE 가 아니라 PREPARED 상태의 SSP1 해제를 원함) DMA area 는 그대로 둬서 `media_addon_server` 가 깨지지 않게 함. 다음 시작 때 `sof_pcm_open()` 에서 DAI 를 다시 바인딩. HW_FREE 메시지에 빈 바디 대신 SSP 바디 전체를 실어 보냄(비어 있으면 -22 로 거절). stop 이 `pcm_params_sent` 를 끄는 지금 구조에서 `buffer_exchange` 가 그 플래그로 조기 리턴하지 않도록 수정 |
 
 3110에는 Elan 또는 Goodix 터치패드가 들어 있습니다. Elan(`ELAN0000`)은 실제 기기에서
 확인했습니다. Goodix(`GDIX0000`, 패치 `0002`)는 확인하지 못했습니다.

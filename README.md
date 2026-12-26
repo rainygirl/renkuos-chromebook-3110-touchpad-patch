@@ -54,6 +54,7 @@ working then.
 | `0006` ps2, intel_extreme | The brightness keys were dropped, and the GPU, listed as a desktop part, offered no backlight control. |
 | `0007` i2c_elan | The physical pad width was never set, so movement_maker used a Synaptics scale that distorted the axes and jumped the pointer in steps. |
 | `0008` sof | On a mixer reconnect (e.g. after `renku-usbdac` routed audio to a USB DAC and back), the speaker stayed silent: PCM_FREE was sent but the DAI (SSP1) was never released, so the next `STREAM_TRIG_START` was rejected with -16 (EBUSY) then -22 (EINVAL) forever. |
+| `0010` sof | Patch 0008's HW_FREE only ran from `sof_pcm_close()`, but `media_server` takes a different stop path on a mixer switch — `B_MULTI_BUFFER_FORCE_STOP` reaches `sof_pcm_stop()` (TRIGGER_STOP only), leaving SSP1 bound. Route the stop through a new `sof_pcm_hw_free()` that sends DAI_CONFIG(HW_FREE) before PCM_FREE (the firmware wants SSP1 released from PREPARED, not ACTIVE) while keeping the DMA areas mapped so `media_addon_server` does not fault, re-bind the DAI from `sof_pcm_open()` on the next start, send the full SSP body in HW_FREE (an empty one is rejected with -22), and stop `buffer_exchange` from short-circuiting on `pcm_params_sent==false` now that stop clears the flag. |
 
 The 3110 comes with an Elan or a Goodix touchpad. The Elan one (`ELAN0000`) was
 tested on a real machine. The Goodix one (`GDIX0000`, patch `0002`) was not.
