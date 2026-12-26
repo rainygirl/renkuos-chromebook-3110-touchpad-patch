@@ -52,6 +52,7 @@ working then.
 | `0004` i2c_elan | The touchpad was read every 8 ms instead of when it had a report, and the pointer jumped. |
 | `0005` sof | The speaker is behind the audio DSP, which had no driver ("could not find the mixer"). |
 | `0006` ps2, intel_extreme | The brightness keys were dropped, and the GPU, listed as a desktop part, offered no backlight control. |
+| `0007` i2c_elan | The physical pad width was never set, so movement_maker used a Synaptics scale that distorted the axes and jumped the pointer in steps. |
 
 The 3110 comes with an Elan or a Goodix touchpad. The Elan one (`ELAN0000`) was
 tested on a real machine. The Goodix one (`GDIX0000`, patch `0002`) was not.

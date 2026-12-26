@@ -1,0 +1,108 @@
+From 9f8b84ada3e39abe7b61d49cf31a9bc7f2ae48ec Mon Sep 17 00:00:00 2001
+From: rainygirl <rainygirl@gmail.com>
+Date: Sat, 26 Dec 2026 14:47:17 +0900
+Subject: [PATCH] i2c_elan: smooth cursor with the physical pad width
+
+Without the physical width of the pad, movement_maker falls back to a
+Synaptics-calibrated scale (SYN_WIDTH=4100, SYN_HEIGHT=3140). The Dell
+Chromebook 3110 touchpad is 3037x1657; its axes come out ~40% apart in
+that scale, and _GetRawMovement halves small deltas and drops the
+sub-pixel remainder of an axis that pauses for 4 packets. The pointer
+jumps in steps instead of following the finger.
+
+Read the Elan resolution register (0x0108) and set the width on
+fHardwareSpecs so movement_maker uses its per-millimetre scale
+(_GetScaledMovement) instead. For patterns 0 and 1, the resolution is
+(signed 8-bit value) * 10 + 790 dpi, and x and y share it. If the
+firmware does not report it or returns something out of range, the
+width stays 0 and the legacy path is used as before.
+
+Assisted-by: Claude Opus 4.7
+Signed-off-by: rainygirl <rainygirl@gmail.com>
+---
+ .../drivers/input/i2c_elan/ELANDevice.cpp     | 27 +++++++++++++++++++
+ .../drivers/input/i2c_elan/ELANDevice.h       |  2 ++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
+index 1f7bd2b602..315af1132d 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.cpp
+@@ -37,6 +37,7 @@
+ #define ETP_I2C_FW_VERSION_CMD	0x0102
+ #define ETP_I2C_MAX_X_AXIS_CMD	0x0106
+ #define ETP_I2C_MAX_Y_AXIS_CMD	0x0107
++#define ETP_I2C_RESOLUTION_CMD	0x0108
+ #define ETP_I2C_PRESSURE_CMD	0x010A
+ #define ETP_I2C_SET_CMD			0x0300
+ 
+@@ -97,6 +98,7 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
+ 		fMaxX(0),
+ 		fMaxY(0),
+ 		fPressureAdjustment(0),
++		fPhysicalWidth(0),
+ 		fBadReports(0),
+ 		fLineSilent(false),
+ 		fFingerMask(0),
+@@ -126,6 +128,14 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
+ 	fHardwareSpecs.areaEndX = fMaxX;
+ 	fHardwareSpecs.areaStartY = 0;
+ 	fHardwareSpecs.areaEndY = fMaxY;
++	// With the physical width, movement_maker moves the pointer by the same
++	// distance for a millimetre on every pad, rather than across the screen
++	// by the same part for the same part of the pad. Elan touchpads have the
++	// same resolution on both axes, so the x width alone is enough. Without
++	// it movement_maker falls back to a Synaptics-calibrated scale that
++	// distorts the axes of a non-Synaptics-shaped pad and loses parts of
++	// shallow diagonals.
++	fHardwareSpecs.width = fPhysicalWidth;
+ 	// The Synaptics driver uses 55 for a pad about 4000 units wide.
+ 	fHardwareSpecs.edgeMotionWidth = max_c(fMaxX * 55 / 4000, 1);
+ 	fHardwareSpecs.minPressure = 0;
+@@ -135,6 +145,10 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
+ 	TRACE_ALWAYS("touchpad %ux%u, pattern %u, report length %" B_PRIuSIZE
+ 		", %s\n", fMaxX, fMaxY, fPattern, fReportLength,
+ 		fInputReady != NULL ? "input ready line" : "polling");
++	if (fPhysicalWidth != 0) {
++		TRACE_ALWAYS("touchpad: %u.%u mm wide\n", fPhysicalWidth / 10,
++			fPhysicalWidth % 10);
++	}
+ 
+ 	// Stay quiet until someone opens the device.
+ 	_Sleep();
+@@ -317,6 +331,19 @@ ELANDevice::_QueryDevice()
+ 		return B_BAD_DATA;
+ 	}
+ 
++	// The resolution register gives the x and y resolution of the pad as an
++	// 8-bit offset from 790 dpi (10 dpi per step, same formula pattern 0 and
++	// pattern 1 use). Zero or a value out of range means the firmware does
++	// not report it; the physical width stays unknown, and movement_maker
++	// falls back to its Synaptics scale.
++	if (_ReadRegister(ETP_I2C_RESOLUTION_CMD, value, sizeof(value)) == B_OK) {
++		int32 dpi = (int32)(int8)value[0] * 10 + 790;
++		if (dpi >= 500 && dpi <= 2000) {
++			// width in tenths of a millimetre = maxX * 25.4 * 10 / dpi
++			fPhysicalWidth = (uint16)((uint32)fMaxX * 254 / dpi);
++		}
++	}
++
+ 	status = _ReadRegister(ETP_I2C_PRESSURE_CMD, value, sizeof(value));
+ 	if (status != B_OK)
+ 		return status;
+diff --git a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h
+index e645fe4552..08b8d9d676 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h
++++ b/src/add-ons/kernel/drivers/input/i2c_elan/ELANDevice.h
+@@ -95,6 +95,8 @@ private:
+ 			uint16				fMaxX;
+ 			uint16				fMaxY;
+ 			uint8				fPressureAdjustment;
++			uint16				fPhysicalWidth;
++				// width of the pad in tenths of a mm, 0 if not known
+ 
+ 			uint8				fReport[ELAN_MAX_REPORT_LENGTH];
+ 			uint8				fLastReport[ELAN_MAX_REPORT_LENGTH];
+-- 
+2.54.0
+
